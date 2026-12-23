@@ -152,10 +152,16 @@ jobs:
           tar -czf "${archive}" -C "${stage}" .
           mkdir -p dist
           mv "${archive}" "dist/${archive}"
+          # The runner can execute only the x86_64 Linux binaries.
+          if [[ "$TARGET" == x86_64-unknown-linux-* ]]; then
+            scripts/check-release-archive.sh "dist/${archive}" "${GITHUB_REF_NAME#v}"
+          else
+            scripts/check-release-archive.sh "dist/${archive}"
+          fi
 
       # Seven days, not one: publish waits at the approval gate, and a one-day
       # retention loses the binaries over a weekend. Recovery would need a
-      # fresh tag and a full rebuild.
+      # full rebuild.
       - name: Upload the archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -220,6 +226,8 @@ jobs:
             exit 1
           fi
 
+      # Keep the assets on `create`, which publishes only after every upload.
+      # A separate upload step leaves a public release with files missing.
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -232,16 +240,7 @@ jobs:
             prerelease=true
           fi
           echo "PRERELEASE=${prerelease}" >> "$GITHUB_ENV"
-          gh release create "$VERSION" --title "$VERSION" --notes-file /tmp/release-body.md --prerelease="$prerelease" --repo "$REPOSITORY"
-
-      - name: Upload the assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ github.ref_name }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh release upload "$VERSION" dist/*.tar.gz dist/SHA256SUMS --repo "$REPOSITORY"
+          gh release create "$VERSION" dist/*.tar.gz dist/SHA256SUMS --title "$VERSION" --notes-file /tmp/release-body.md --prerelease="$prerelease" --repo "$REPOSITORY"
 
       # The tap is a separate repository, so the workflow token cannot reach it.
       # An installation token can, and a commit made with one through the API
