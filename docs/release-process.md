@@ -176,20 +176,18 @@ URL and the checksum beside it.
 
 It commits through the GitHub API with a token from a GitHub App on the tap. The
 app id and private key live on the `release` environment. Prereleases are
-skipped. Rerunning the script on a current formula does nothing.
+skipped.
 
-If only the bump failed, the release is public and a rerun is refused. Fix the
-cause, then run the script by hand on the published `SHA256SUMS`. Set `GH_TOKEN`
-to an installation token for the tap App. A personal token does not work: GitHub
-signs an API commit only for an App or a bot, and the tap rejects an unsigned
-one.
+If only the bump failed, the release is public and a rerun is refused. Print the
+published checksums:
 
 ```sh
-sums="$(mktemp -d)"
-gh release download v0.1.0 --repo aw-tools/aw-cli --pattern SHA256SUMS --dir "$sums"
-GH_TOKEN=<installation-token> VERSION=v0.1.0 SUMS="$sums/SHA256SUMS" \
-  scripts/bump-tap-formula.sh
+gh release download v0.1.0 --repo aw-tools/aw-cli --pattern SHA256SUMS --output -
 ```
+
+In the tap's `Formula/aw-cli.rb`, put the new tag in all four download URLs and
+the matching checksum below each. Push that as a signed commit; the tap rejects
+an unsigned one. Fix the cause on `main` before the next release.
 
 Verify after a release on a clean machine:
 
@@ -239,11 +237,13 @@ gh run rerun <run-id> --failed
 
 After 7 days the build artifacts are gone. Cancel a run still waiting for
 approval, then rerun all jobs without `--failed`, within 30 days of the run.
+Later, delete the tag and retag that commit.
 
 A rerun uses the tagged commit, so it cannot fix a failing `just ci`, the
 changelog section, a workflow bug or a wrong version in `Cargo.toml`. For these,
-delete the tag, fix on `main` and cut the next version. For a mistyped or
-misplaced tag, see "The tag points at the wrong commit".
+if the tag has no public release, delete it, fix on `main` and cut the next
+version. For a mistyped or misplaced tag, see "The tag points at the wrong
+commit".
 
 The next version is the next patch version, or the next `rc.N` for a candidate.
 Before preparing it, move the unreleased version's changelog section back under
@@ -260,14 +260,20 @@ git tag -d v0.1.0
 
 ### The tag points at the wrong commit
 
-The workflow builds the commit the tag names, not `main`. Cancel the run with
-`gh run cancel <run-id>`, which may come too late or leave a draft. Once it
-stops, run the commands under "The publish job fails", then return here. Never
-rerun: that publishes the wrong commit.
+Cancel the run with `gh run cancel <run-id>`, which may come too late or leave a
+draft. Never rerun: that publishes the wrong commit. Once the run stops, look
+for a release:
 
-If the release is public, see "A public release has the wrong commit". Otherwise
-delete the tag. If the right commit is on `main`, tag it with the version you
-meant. If `main` needs a change, make it and cut the next version.
+```sh
+gh release view v0.1.0 --json isDraft
+```
+
+On `false` it is public: see "A public release has the wrong commit". On `true`,
+delete the draft with `gh release delete v0.1.0 --yes`.
+
+With no release left, delete the tag. If the right commit is on `main`, tag it
+with the version you meant. If `main` needs a change, make it and cut the next
+version.
 
 ### One build target fails
 
