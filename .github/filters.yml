@@ -12,6 +12,7 @@ rust: &rust
   - Cargo.lock
   - Cargo.toml
   - rust-toolchain.toml
+  - scripts/check-release-archive.sh
   - src/**
   - tests/**
 
