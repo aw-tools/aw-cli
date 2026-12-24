@@ -128,6 +128,21 @@ where
     Ok(std::mem::take(&mut *lock(&counts)))
 }
 
+/// Join work run beside the pool, showing `waiting`, if given, on the
+/// indicator's row when it has outlasted the fetches. `None` if it panicked.
+pub fn join_after<T>(
+    handle: std::thread::ScopedJoinHandle<'_, T>,
+    waiting: Option<&str>,
+) -> Option<T> {
+    let mut progress = Progress::new(0);
+    if let Some(waiting) = waiting.filter(|_| !handle.is_finished()) {
+        progress.show(waiting);
+    }
+    let result = handle.join();
+    progress.erase();
+    result.ok()
+}
+
 /// Take a lock, recovering a poisoned one rather than panicking: a panic on one
 /// fetch thread must not turn the whole run into a cascade of secondary panics
 /// on every sibling that touches the same state.
@@ -196,6 +211,14 @@ impl Progress {
         }
         let in_flight: Vec<&str> = self.in_flight.iter().map(String::as_str).collect();
         let line = reporting::sync_progress(self.done, self.total, &in_flight, self.width);
+        self.show(&line);
+    }
+
+    /// Rewrite the indicator's row.
+    fn show(&mut self, line: &str) {
+        if !self.active {
+            return;
+        }
         let mut stderr = std::io::stderr();
         // Carriage return plus erase-to-end-of-line, so a shorter line does not
         // leave the tail of a longer one behind it.

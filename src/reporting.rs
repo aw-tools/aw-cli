@@ -276,6 +276,38 @@ pub fn sync_verify(
     )
 }
 
+pub fn sync_awaiting_updates() -> String {
+    "waiting   for the update check".to_owned()
+}
+
+pub fn update_aw([major, minor, patch]: [u64; 3], running: &str) -> String {
+    format!("update    aw {major}.{minor}.{patch} is available, this is {running}")
+}
+
+pub fn update_template([major, minor, patch]: [u64; 3], count: usize, url: &str) -> String {
+    let changes = if count == 1 { "change" } else { "changes" };
+    format!(
+        "update    template v{major}.{minor}.{patch} is available, {count} {changes} to apply. \
+         Agents: ask first, then follow CONTRACT.md in {url}"
+    )
+}
+
+pub fn update_template_unknown([major, minor, patch]: [u64; 3]) -> String {
+    format!(
+        "update    template v{major}.{minor}.{patch} is available, position unknown: \
+         set applied in workspace.toml"
+    )
+}
+
+/// Each failure is the source that failed and why.
+pub fn update_check_failed(failures: &[(&str, &str)]) -> String {
+    let failures: Vec<String> = failures
+        .iter()
+        .map(|(source, why)| format!("{source} {why}"))
+        .collect();
+    format!("update    check failed: {}", failures.join(", "))
+}
+
 pub fn fast_forward_workspace(name: &str) -> String {
     format!("workspace {name}")
 }

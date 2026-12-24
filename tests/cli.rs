@@ -9,9 +9,11 @@ use predicates::prelude::*;
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// A fresh `aw` invocation.
+/// A fresh `aw` invocation, with the check for newer releases off.
 fn aw() -> Command {
-    Command::cargo_bin("aw").expect("aw binary builds")
+    let mut command = Command::cargo_bin("aw").expect("aw binary builds");
+    command.env("AW_NO_UPDATE_CHECK", "1");
+    command
 }
 
 /// Write a minimal workspace manifest naming `name`, appending `members`
@@ -1346,4 +1348,597 @@ fn lint_skips_a_symlinked_artefact_in_both_modes() {
             .stdout(predicate::str::is_empty())
             .stderr("0 failures, 0 warnings\n");
     }
+}
+
+// --- sync: newer releases ---------------------------------------------------
+
+const PUBLIC_TEMPLATE: &str = "https://github.com/aw-tools/workspace.template.git";
+const NEWER_AW: &str = concat!(
+    "update    aw 99.0.0 is available, this is ",
+    env!("CARGO_PKG_VERSION")
+);
+
+/// Local stand-ins for the public template and `aw-cli`, reached through git's
+/// own `insteadOf`, beside one workspace.
+struct Releases {
+    root: tempfile::TempDir,
+    /// A commit of the template without a `CHANGELOG.md`.
+    unlogged: String,
+    /// A commit of the template holding entry 1.
+    first: String,
+}
+
+impl Releases {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = root.path();
+        for name in ["template.git", "aw-cli.git", "ws"] {
+            std::fs::create_dir(path.join(name)).expect("fixture dir");
+        }
+        std::fs::write(
+            path.join("gitconfig"),
+            format!(
+                "[url \"{0}/template\"]\n\tinsteadOf = https://github.com/aw-tools/workspace.template\n\
+                 [url \"{0}/aw-cli\"]\n\tinsteadOf = https://github.com/aw-tools/aw-cli\n\
+                 [protocol \"ext\"]\n\tallow = always\n",
+                path.display()
+            ),
+        )
+        .expect("gitconfig");
+
+        let cli = path.join("aw-cli.git");
+        git_in(&cli, &["init", "-q"]);
+        git_in(&cli, &["commit", "-qm", "release", "--allow-empty"]);
+        for tag in ["v0.7.1", "v99.0.0", "v100.0.0-rc.1", "v101.0.0-alpha"] {
+            git_in(&cli, &["tag", tag]);
+        }
+
+        let template = path.join("template.git");
+        git_in(&template, &["init", "-q"]);
+        git_in(&template, &["commit", "-qm", "empty", "--allow-empty"]);
+        let unlogged = git_in(&template, &["rev-parse", "HEAD"]);
+        write_changelog(&template, &[1]);
+        commit_all(&template);
+        let first = git_in(&template, &["rev-parse", "HEAD"]);
+        write_changelog(&template, &[4, 3, 2, 1]);
+        commit_all(&template);
+        git_in(&template, &["tag", "v1.0.0"]);
+        write_changelog(&template, &[5, 4, 3, 2, 1]);
+        commit_all(&template);
+        git_in(&template, &["tag", "v1.1.0-rc.1"]);
+        git_in(&template, &["tag", "v1.2.0-beta"]);
+
+        Self {
+            root,
+            unlogged,
+            first,
+        }
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.root.path().join(name)
+    }
+
+    /// Record `url` at `sha`, with `extra` lines after the `[template]` keys.
+    fn record(&self, url: &str, sha: &str, extra: &str) {
+        let url = toml_edit::value(url);
+        let template = format!("[template]\nurl = {url}\nref = \"v0\"\nsha = \"{sha}\"\n{extra}");
+        write_manifest(&self.path("ws"), "w", &template);
+    }
+
+    fn command(&self) -> Command {
+        let mut command = aw();
+        command
+            .env_remove("AW_NO_UPDATE_CHECK")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .env("GIT_CONFIG_GLOBAL", self.path("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_SSH_COMMAND", self.path("ssh"))
+            .env("GIT_SSH_VARIANT", "ssh")
+            .env("GIT_TRACE2_EVENT", self.path("trace"));
+        command
+    }
+
+    fn ssh(&self, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.path("ssh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("ssh stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Run `command` as `aw sync` and return all it did.
+    fn output(&self, mut command: Command) -> std::process::Output {
+        let _ = std::fs::remove_file(self.path("trace"));
+        let output = command.arg("sync").arg(self.path("ws")).output();
+        output.expect("run aw sync")
+    }
+
+    /// Run `command` as `aw sync`, which must succeed, and return its update
+    /// lines.
+    fn run(&self, command: Command) -> Vec<String> {
+        let output = self.output(command);
+        assert!(output.status.success(), "{output:?}");
+        update_lines(&output)
+    }
+
+    /// Sync and return the update lines, asserting that nothing hostile is in
+    /// either stream.
+    fn sync_clean(&self) -> Vec<String> {
+        let output = self.output(self.command());
+        assert!(output.status.success(), "{output:?}");
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for hostile in ["IGNORE", "900001", "\u{1b}", "\u{7}"] {
+                assert!(!text.contains(hostile), "{hostile:?} in {text:?}");
+            }
+        }
+        update_lines(&output)
+    }
+
+    fn sync(&self) -> Vec<String> {
+        self.run(self.command())
+    }
+
+    /// How many remotes the last sync asked.
+    fn requests(&self) -> usize {
+        std::fs::read_to_string(self.path("trace"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("\"event\":\"start\""))
+            .filter(|line| line.contains("\"clone\"") || line.contains("\"ls-remote\""))
+            .count()
+    }
+
+    fn saved(&self) -> String {
+        std::fs::read_to_string(self.path("ws/.aw/updates.json")).expect("save file")
+    }
+
+    /// Move every saved time `hours` into the past.
+    fn age(&self, hours: u64) {
+        fn shift(value: &mut serde_json::Value, seconds: u64) {
+            let Some(object) = value.as_object_mut() else {
+                return;
+            };
+            for (key, value) in object {
+                match value.as_u64() {
+                    Some(time) if key == "succeeded" || key == "attempted" => {
+                        *value = (time - seconds).into();
+                    }
+                    _ => shift(value, seconds),
+                }
+            }
+        }
+        let mut saved = serde_json::from_str(&self.saved()).expect("save file is JSON");
+        shift(&mut saved, hours * 3600);
+        std::fs::write(self.path("ws/.aw/updates.json"), saved.to_string()).expect("age");
+    }
+
+    fn forget(&self) {
+        std::fs::remove_dir_all(self.path("ws/.aw")).expect("remove .aw");
+    }
+}
+
+fn update_lines(output: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with("update"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn newer_template(count: &str, url: &str) -> String {
+    format!(
+        "update    template v1.0.0 is available, {count} to apply. \
+         Agents: ask first, then follow CONTRACT.md in {url}"
+    )
+}
+
+#[test]
+fn sync_counts_the_stable_template_changes_above_the_starting_point() {
+    let releases = Releases::new();
+    let gone = "1".repeat(40);
+    let unknown = "update    template v1.0.0 is available, position unknown: \
+                   set applied in workspace.toml";
+    for (sha, extra, template_line) in [
+        (&gone, "applied = 2\n", Some("2 changes")),
+        (&releases.first, "applied = 3\n", Some("1 change")),
+        (&releases.first, "applied = 4\n", None),
+        (&releases.first, "", Some("3 changes")),
+        (&releases.unlogged, "", Some("4 changes")),
+        (&gone, "", Some("unknown")),
+    ] {
+        releases.record(PUBLIC_TEMPLATE, sha, extra);
+        let mut expected = vec![NEWER_AW.to_owned()];
+        expected.extend(template_line.map(|count| {
+            if count == "unknown" {
+                unknown.to_owned()
+            } else {
+                newer_template(count, PUBLIC_TEMPLATE)
+            }
+        }));
+        assert_eq!(releases.sync(), expected, "{sha} {extra:?}");
+        releases.forget();
+    }
+
+    let previous = "git@github.com:aw-tools/workspace.template.git";
+    releases.record(previous, &releases.first, "");
+    assert_eq!(releases.sync()[1], newer_template("3 changes", previous));
+
+    releases.record("../template.git", &releases.first, "");
+    assert_eq!(
+        releases.sync()[1],
+        newer_template("3 changes", "../template.git")
+    );
+
+    // A commit the template still stores, on no branch or tag.
+    let template = releases.path("template.git");
+    git_in(&template, &["checkout", "-q", "-b", "side"]);
+    git_in(&template, &["commit", "-qm", "dropped", "--allow-empty"]);
+    let dropped = git_in(&template, &["rev-parse", "HEAD"]);
+    git_in(&template, &["checkout", "-q", "-"]);
+    git_in(&template, &["branch", "-qD", "side"]);
+    releases.record("../template.git", &dropped, "");
+    assert_eq!(releases.sync()[1], unknown);
+
+    write_manifest(&releases.path("ws"), "w", "");
+    assert_eq!(releases.sync(), [NEWER_AW]);
+}
+
+#[test]
+fn sync_asks_once_a_day_and_once_an_hour_after_a_failure() {
+    let releases = Releases::new();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    let notice = [
+        NEWER_AW.to_owned(),
+        newer_template("3 changes", PUBLIC_TEMPLATE),
+    ];
+    assert_eq!(releases.sync(), notice);
+    assert_eq!(releases.requests(), 2);
+    releases.age(23);
+    assert_eq!(releases.sync(), notice);
+    assert_eq!(releases.requests(), 0, "within a day of a success");
+
+    std::fs::rename(releases.path("template.git"), releases.path("away")).expect("hide");
+    releases.age(2);
+    let lines = releases.sync();
+    assert_eq!(lines[0], "update    check failed: template unreachable");
+    assert_eq!(lines[1..], notice, "the last good result stays");
+    assert_eq!(releases.sync(), notice, "a failure is said once");
+    assert_eq!(releases.requests(), 0, "within an hour of a failure");
+    releases.age(2);
+    releases.sync();
+    assert_eq!(releases.requests(), 1, "only the failed source");
+}
+
+#[test]
+fn the_notice_follows_the_manifest_and_either_switch_stops_it() {
+    let releases = Releases::new();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    releases.sync();
+
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "applied = 4\n");
+    assert_eq!(releases.sync(), [NEWER_AW]);
+    assert_eq!(releases.requests(), 0, "applied is read live");
+
+    releases.record(PUBLIC_TEMPLATE, &releases.unlogged, "");
+    assert_eq!(
+        releases.sync()[1],
+        newer_template("4 changes", PUBLIC_TEMPLATE)
+    );
+    assert_eq!(releases.requests(), 1, "a changed sha");
+
+    releases.record("../missing", &releases.unlogged, "");
+    assert_eq!(
+        releases.sync(),
+        ["update    check failed: template unreachable", NEWER_AW]
+    );
+    assert_eq!(releases.requests(), 1, "a changed address");
+
+    // The running version catching up with the newest one.
+    let saved = releases
+        .saved()
+        .replace("[99,0,0]", &current_version_array());
+    std::fs::write(releases.path("ws/.aw/updates.json"), saved).expect("edit save file");
+    assert!(releases.sync().is_empty());
+
+    // Each switch, over a saved newer release and with a check due.
+    releases.forget();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    assert_eq!(releases.sync().len(), 2);
+    releases.age(25);
+    releases.record(
+        PUBLIC_TEMPLATE,
+        &releases.first,
+        "[updates]\ncheck = false\n",
+    );
+    assert!(releases.sync().is_empty(), "check = false");
+    assert_eq!(releases.requests(), 0, "check = false");
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    let mut off = releases.command();
+    off.env("AW_NO_UPDATE_CHECK", "1");
+    assert!(releases.run(off).is_empty(), "AW_NO_UPDATE_CHECK");
+    assert_eq!(releases.requests(), 0, "AW_NO_UPDATE_CHECK");
+}
+
+fn current_version_array() -> String {
+    format!("[{}]", env!("CARGO_PKG_VERSION").replace('.', ","))
+}
+
+#[test]
+fn a_damaged_or_unwritable_save_file_does_not_fail_sync() {
+    let releases = Releases::new();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    releases.sync();
+    for damage in ["", "not json {", "{\"template\":5}"] {
+        std::fs::write(releases.path("ws/.aw/updates.json"), damage).expect("damage");
+        assert_eq!(releases.sync().len(), 2, "{damage:?}");
+        assert_eq!(releases.requests(), 2, "{damage:?} is never checked");
+    }
+    releases.forget();
+    std::fs::write(releases.path("ws/.aw"), "").expect("a file in the way");
+    assert!(releases.sync().is_empty());
+}
+
+#[test]
+fn an_unwritable_aw_directory_stops_the_request_and_keeps_the_notice() {
+    use std::os::unix::fs::PermissionsExt;
+    let releases = Releases::new();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    let notice = releases.sync();
+    releases.age(25);
+    let directory = releases.path("ws/.aw");
+    let mode = |mode| {
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    mode(0o500);
+    let lines = releases.sync();
+    let requests = releases.requests();
+    mode(0o700);
+    assert_eq!(lines, notice);
+    assert_eq!(requests, 0);
+}
+
+#[test]
+fn a_failure_is_said_when_a_later_step_of_sync_fails() {
+    let releases = Releases::new();
+    releases.record("../missing", &releases.first, "");
+    // Skills cannot be linked beneath a file.
+    std::fs::write(releases.path("ws/.claude"), "").expect("a file in the way");
+    let output = releases.output(releases.command());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        update_lines(&output),
+        ["update    check failed: template unreachable", NEWER_AW]
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(".claude"), "{stderr}");
+}
+
+#[test]
+fn a_transport_the_user_forbids_is_not_used() {
+    let releases = Releases::new();
+    let asked = releases.path("asked");
+    releases.ssh(&format!("touch '{}'; exit 255", asked.display()));
+    let unsupported = "update    check failed: template unsupported address";
+    let url = "ssh://git@host.invalid/t.git";
+
+    let config = std::fs::read_to_string(releases.path("gitconfig")).expect("gitconfig");
+    for never in [
+        "[protocol \"ssh\"]\n\tallow = never\n",
+        "[protocol]\n\tallow = never\n[protocol \"file\"]\n\tallow = always\n",
+    ] {
+        std::fs::write(releases.path("gitconfig"), format!("{config}{never}")).expect("gitconfig");
+        releases.record(url, &releases.first, "");
+        assert_eq!(releases.sync(), [unsupported, NEWER_AW], "{never:?}");
+        releases.forget();
+    }
+
+    let never = "[protocol \"ssh\"]\n\tallow = never\n";
+    std::fs::write(releases.path("gitconfig"), format!("{config}{never}")).expect("gitconfig");
+    std::fs::write(releases.path("empty"), "").expect("empty config");
+    let mut elsewhere = releases.command();
+    elsewhere.env("GIT_CONFIG", releases.path("empty"));
+    assert_eq!(releases.run(elsewhere), [unsupported, NEWER_AW]);
+    assert!(!asked.exists(), "ssh was run");
+    releases.forget();
+
+    std::fs::write(releases.path("gitconfig"), config).expect("gitconfig");
+    let mut narrowed = releases.command();
+    narrowed.env("GIT_ALLOW_PROTOCOL", "file:ext");
+    assert_eq!(releases.run(narrowed), [unsupported, NEWER_AW]);
+    assert!(!asked.exists(), "ssh was run");
+}
+
+#[test]
+fn a_recorded_address_with_credentials_is_refused_and_not_copied() {
+    let releases = Releases::new();
+    for url in [
+        "https://user:s3cret@host.invalid/t.git",
+        "https://host.invalid/t.git?token=s3cret",
+        "http::http://user:s3cret@host.invalid/t.git",
+        "  http://user:s3cret@host.invalid/t.git",
+        "http://user:s3cret/rest@host.invalid/t.git",
+        "http:///user:s3cret@host.invalid/t.git",
+    ] {
+        releases.record(url, &releases.first, "");
+        let output = releases.output(releases.command());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            update_lines(&output),
+            [
+                "update    check failed: template unsupported address",
+                NEWER_AW
+            ],
+            "{url}"
+        );
+        assert_eq!(releases.requests(), 1, "aw alone: {url}");
+        let shown = format!("{output:?}{}", releases.saved());
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert_eq!(releases.sync(), [NEWER_AW], "said once: {url}");
+        releases.forget();
+    }
+
+    let config = std::fs::read_to_string(releases.path("gitconfig")).expect("gitconfig");
+    let url = "https://host.invalid:8443/a@b/template.git";
+    let redirect = format!(
+        "[url \"{}/template\"]\n\tinsteadOf = https://host.invalid:8443/a@b/template\n",
+        releases.root.path().display()
+    );
+    std::fs::write(releases.path("gitconfig"), config + &redirect).expect("gitconfig");
+    releases.record(url, &releases.first, "");
+    assert_eq!(releases.sync()[1], newer_template("3 changes", url));
+    releases.forget();
+
+    releases.ssh("exit 255");
+    releases.record("[::1]:t.git", &releases.first, "");
+    assert_eq!(
+        releases.sync()[0],
+        "update    check failed: template unreachable"
+    );
+}
+
+#[test]
+fn the_check_ignores_the_repository_variables_of_the_caller() {
+    let releases = Releases::new();
+    let other = releases.path("other");
+    std::fs::create_dir(&other).expect("fixture dir");
+    git_in(&other, &["init", "-q"]);
+    write_changelog(&other, &[9, 8, 7, 6, 5, 4, 3, 2, 1]);
+    commit_all(&other);
+    git_in(&other, &["tag", "v50.0.0"]);
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    let git_dir = other.join(".git");
+    for (variable, value) in [
+        ("GIT_DIR", git_dir.as_os_str()),
+        ("GIT_NAMESPACE", "elsewhere".as_ref()),
+    ] {
+        let mut command = releases.command();
+        command.env(variable, value);
+        assert_eq!(
+            releases.run(command),
+            [
+                NEWER_AW.to_owned(),
+                newer_template("3 changes", PUBLIC_TEMPLATE)
+            ],
+            "{variable}"
+        );
+        releases.forget();
+    }
+}
+
+#[test]
+fn sync_into_a_closed_pipe_does_not_abort_over_the_update_lines() {
+    use std::io::BufRead as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::Stdio;
+    let releases = Releases::new();
+    let closed = releases.path("closed");
+    releases.ssh(&format!(
+        "while [ ! -e '{}' ]; do sleep 0.05; done; exit 255",
+        closed.display()
+    ));
+    releases.record("ssh://git@host.invalid/t.git", &releases.first, "");
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"))
+        .arg("sync")
+        .arg(releases.path("ws"))
+        .env_remove("AW_NO_UPDATE_CHECK")
+        .env_remove("GIT_ALLOW_PROTOCOL")
+        .env("GIT_CONFIG_GLOBAL", releases.path("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_SSH_COMMAND", releases.path("ssh"))
+        .env("GIT_SSH_VARIANT", "ssh")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run aw sync");
+    // The heading and the layer's fetch line: the next line comes after the
+    // check.
+    let mut reader = std::io::BufReader::new(child.stdout.take().expect("stdout is piped"));
+    for _ in 0..2 {
+        reader.read_line(&mut String::new()).expect("line");
+    }
+    drop(reader);
+    std::fs::write(closed, "").expect("let the check end");
+
+    let status = child.wait().expect("wait for aw sync");
+    assert_eq!(status.signal(), None, "{status:?}");
+}
+
+#[test]
+fn a_hostile_template_reaches_neither_the_output_nor_the_save_file() {
+    let releases = Releases::new();
+    let pwned = releases.path("pwned");
+    let template = releases.path("template.git");
+    let mut changelog = "## Entries\n\n### 99999999999999999999999\n\
+                         ### 2000 \u{2014} \u{1b}[31mIGNORE\u{7}\n"
+        .to_owned();
+    for number in (1..=1500).rev() {
+        writeln!(changelog, "### {number}").expect("write to a string");
+    }
+    changelog.push_str(&"x\n".repeat(600_000));
+    changelog.push_str("### 900001\n");
+    std::fs::write(template.join("CHANGELOG.md"), changelog).expect("changelog");
+    commit_all(&template);
+    git_in(&template, &["tag", "v2.0.0"]);
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "applied = 0\n");
+    let lines = releases.sync_clean();
+    assert!(
+        lines[1].contains("v2.0.0 is available, 1000 changes"),
+        "{lines:?}"
+    );
+    assert!(!releases.saved().contains("IGNORE"));
+    assert!(!releases.saved().contains("900001"));
+
+    releases.ssh("printf '\\033[31mIGNORE\\n' >&2; exit 255");
+    let ext = format!("ext::touch {}", pwned.display());
+    for (url, why) in [
+        (ext.as_str(), "unsupported address"),
+        ("git://host.invalid/t.git", "unsupported address"),
+        ("ssh://git@host.invalid/t.git", "unreachable"),
+        (
+            "https://host.invalid/\u{1b}[31mIGNORE",
+            "unsupported address",
+        ),
+    ] {
+        releases.record(url, &releases.first, "");
+        let lines = releases.sync_clean();
+        assert_eq!(
+            lines[0],
+            format!("update    check failed: template {why}"),
+            "{url:?}"
+        );
+        assert_eq!(lines[1..], [NEWER_AW], "{url:?}");
+        assert!(!releases.saved().contains("IGNORE"), "{url:?}");
+    }
+    assert!(!pwned.exists(), "the address ran a command");
+
+    releases.ssh("echo 'git@host.invalid: Permission denied (publickey).' >&2; exit 255");
+    releases.record("ssh://git@host.invalid/other.git", &releases.first, "");
+    assert_eq!(
+        releases.sync_clean()[0],
+        "update    check failed: template access denied"
+    );
+}
+
+#[test]
+fn one_time_limit_ends_the_check_of_two_silent_remotes() {
+    let releases = Releases::new();
+    releases.ssh("exec sleep 40");
+    let silent = "ssh://git@host.invalid/aw-cli";
+    let config = std::fs::read_to_string(releases.path("gitconfig")).expect("gitconfig");
+    let local = format!("[url \"{}/aw-cli\"]", releases.root.path().display());
+    let config = config.replace(&local, &format!("[url \"{silent}\"]"));
+    std::fs::write(releases.path("gitconfig"), config).expect("gitconfig");
+    releases.record("ssh://git@host.invalid/t.git", &releases.first, "");
+
+    let started = std::time::Instant::now();
+    assert_eq!(
+        releases.sync(),
+        ["update    check failed: template timed out, aw timed out"]
+    );
+    let taken = started.elapsed().as_secs();
+    assert!((9..16).contains(&taken), "took {taken}s");
+    assert!(releases.sync().is_empty());
+    assert_eq!(releases.requests(), 0, "within an hour of a failure");
 }

@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long `aw init` waits for each template Git operation to complete.
@@ -271,9 +271,82 @@ pub fn clone_template(source: &str, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-struct BoundedOutput {
-    status: ExitStatus,
-    stderr: String,
+pub struct BoundedOutput {
+    pub status: ExitStatus,
+    pub stderr: String,
+}
+
+/// The variables that point git at a repository other than the one a command
+/// names: those git lists, less the two that carry the user's own settings,
+/// and `GIT_NAMESPACE`, which its list leaves out.
+pub fn repository_variables() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        run(Path::new("."), &["rev-parse", "--local-env-vars"])
+            .unwrap_or_default()
+            .lines()
+            .filter(|name| !["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"].contains(name))
+            .chain(["GIT_NAMESPACE"])
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// The transports the update check may use: those `aw init` accepts, less any
+/// that the user's `GIT_ALLOW_PROTOCOL` leaves out or, without that variable,
+/// that git's configuration sets to `never`.
+fn check_protocols(dir: &Path) -> String {
+    let mut protocols = vec!["file", "http", "https", "ssh"];
+    if let Some(allowed) = std::env::var_os("GIT_ALLOW_PROTOCOL") {
+        let allowed = allowed.to_string_lossy();
+        protocols.retain(|name| allowed.split(':').any(|held| held == *name));
+    } else {
+        // git exits non-zero when no key matches.
+        let args = ["config", "--null", "--get-regexp", r"^protocol\."];
+        let config = run_without(dir, &args, repository_variables()).unwrap_or_default();
+        let setting = |key: &str| {
+            config
+                .split_terminator('\0')
+                .filter_map(|entry| entry.split_once('\n'))
+                .rfind(|(held, _)| *held == key)
+                .map(|(_, value)| value)
+        };
+        protocols.retain(|name| {
+            setting(&format!("protocol.{name}.allow"))
+                .or_else(|| setting("protocol.allow"))
+                .is_none_or(|value| !value.eq_ignore_ascii_case("never"))
+        });
+    }
+    protocols.join(":")
+}
+
+/// Run a git command for the update check: from `dir`, over the transports
+/// `check_protocols` leaves, without prompting, and ending at `deadline`, when
+/// the result is `None`.
+pub fn ask_remote(
+    dir: &Path,
+    args: &[&std::ffi::OsStr],
+    stdout: Stdio,
+    deadline: Instant,
+) -> io::Result<Option<BoundedOutput>> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .env("GIT_ALLOW_PROTOCOL", check_protocols(dir))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "true")
+        // The failure is told apart by git's untranslated words.
+        .env("LC_ALL", "C");
+    for name in repository_variables() {
+        command.env_remove(name);
+    }
+    run_bounded(
+        &mut command,
+        deadline.saturating_duration_since(Instant::now()),
+    )
 }
 
 /// SIGKILL an entire process group by its leader PID. Paired with a child
@@ -545,23 +618,32 @@ pub fn checkout_detached(dir: &Path, sha: &str) -> Result<()> {
 
 /// The first `limit` bytes of the regular file `path` holds at `commit`, or
 /// `None` when the commit holds no regular file there.
-pub fn read_file_at(dir: &Path, commit: &str, path: &str, limit: u64) -> Result<Option<Vec<u8>>> {
-    let entry = run(dir, &["ls-tree", "-z", commit, "--", path])?;
+pub fn read_file_at(
+    dir: &Path,
+    commit: &str,
+    path: &str,
+    limit: u64,
+    unset: &[String],
+) -> Result<Option<Vec<u8>>> {
+    let entry = run_without(dir, &["ls-tree", "-z", commit, "--", path], unset)?;
     let mut fields = entry.split_ascii_whitespace();
     let (Some("100644" | "100755"), Some("blob"), Some(id)) =
         (fields.next(), fields.next(), fields.next())
     else {
         return Ok(None);
     };
-    let mut child = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args(["cat-file", "blob", id])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("running `git cat-file`")?;
+        .stderr(Stdio::null());
+    for name in unset {
+        command.env_remove(name);
+    }
+    let mut child = command.spawn().context("running `git cat-file`")?;
     let mut bytes = Vec::new();
     // The pipe closes with this statement, so git cannot block on the rest.
     let read = child
@@ -931,7 +1013,7 @@ pub fn probe_remote(url: &str, branch: Option<&str>) -> RemoteProbe {
 /// Turn an `ls-remote` outcome into a probe result, separating an
 /// authentication failure from any other unreachability so `doctor` can suggest
 /// the right remedy.
-fn classify_probe(success: bool, stderr: &str) -> RemoteProbe {
+pub fn classify_probe(success: bool, stderr: &str) -> RemoteProbe {
     if success {
         return RemoteProbe::Reachable;
     }
@@ -1143,10 +1225,17 @@ fn resolved_git_path(dir: &Path, option: &str, description: &str) -> Result<Path
 }
 
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+    run_without(dir, args, &[])
+}
+
+/// `run`, without the environment variables `unset` names.
+pub(crate) fn run_without(dir: &Path, args: &[&str], unset: &[String]) -> Result<String> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir).args(args);
+    for name in unset {
+        command.env_remove(name);
+    }
+    let out = command
         .output()
         .with_context(|| format!("running `git {}`", args.join(" ")))?;
     anyhow::ensure!(

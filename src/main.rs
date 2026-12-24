@@ -20,6 +20,7 @@ mod skills;
 mod status;
 mod sync;
 mod template;
+mod updates;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -81,6 +82,10 @@ enum Verb {
     },
     /// Fetch the workspace layer and managed repositories, and report changes.
     /// Exits non-zero when any fetch fails, the layer's included.
+    ///
+    /// Also checks about once a day for a newer `aw` and template release, and
+    /// says when there is one. `AW_NO_UPDATE_CHECK=1`, or `check = false` under
+    /// `[updates]` in `workspace.toml`, turns this off.
     Sync {
         /// Repositories to fetch at once. 0 or 1 fetches sequentially.
         /// Overrides `sync.concurrency` in the manifest.
