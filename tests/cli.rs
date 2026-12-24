@@ -1479,13 +1479,14 @@ impl Releases {
         self.run(self.command())
     }
 
-    /// How many remotes the last sync asked.
+    /// How many remotes the last run asked, apart from a member named `gone`.
     fn requests(&self) -> usize {
         std::fs::read_to_string(self.path("trace"))
             .unwrap_or_default()
             .lines()
             .filter(|line| line.contains("\"event\":\"start\""))
             .filter(|line| line.contains("\"clone\"") || line.contains("\"ls-remote\""))
+            .filter(|line| !line.contains("\"../gone\""))
             .count()
     }
 
@@ -1495,6 +1496,10 @@ impl Releases {
 
     /// Move every saved time `hours` into the past.
     fn age(&self, hours: u64) {
+        self.age_seconds(hours * 3600);
+    }
+
+    fn age_seconds(&self, seconds: u64) {
         fn shift(value: &mut serde_json::Value, seconds: u64) {
             let Some(object) = value.as_object_mut() else {
                 return;
@@ -1509,12 +1514,27 @@ impl Releases {
             }
         }
         let mut saved = serde_json::from_str(&self.saved()).expect("save file is JSON");
-        shift(&mut saved, hours * 3600);
+        shift(&mut saved, seconds);
         std::fs::write(self.path("ws/.aw/updates.json"), saved.to_string()).expect("age");
     }
 
     fn forget(&self) {
         std::fs::remove_dir_all(self.path("ws/.aw")).expect("remove .aw");
+    }
+
+    /// The saved time at `pointer`, a JSON pointer into the save file.
+    fn saved_time(&self, pointer: &str) -> u64 {
+        let saved: serde_json::Value =
+            serde_json::from_str(&self.saved()).expect("save file is JSON");
+        let time = saved.pointer(pointer).and_then(serde_json::Value::as_u64);
+        time.expect("a saved time")
+    }
+
+    fn set_saved_time(&self, pointer: &str, time: u64) {
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&self.saved()).expect("save file is JSON");
+        *saved.pointer_mut(pointer).expect("a saved time") = time.into();
+        std::fs::write(self.path("ws/.aw/updates.json"), saved.to_string()).expect("edit");
     }
 }
 
@@ -1941,4 +1961,422 @@ fn one_time_limit_ends_the_check_of_two_silent_remotes() {
     assert!((9..16).contains(&taken), "took {taken}s");
     assert!(releases.sync().is_empty());
     assert_eq!(releases.requests(), 0, "within an hour of a failure");
+}
+
+// --- status and doctor: newer releases ---------------------------------------
+
+const NEVER_CHECKED: &str = "update    never checked, run aw sync";
+
+impl Releases {
+    /// Run `command` with `args` on the workspace.
+    fn verb(&self, mut command: Command, args: &[&str]) -> std::process::Output {
+        let _ = std::fs::remove_file(self.path("trace"));
+        let output = command.args(args).arg(self.path("ws")).output();
+        output.expect("run aw")
+    }
+
+    /// The update lines of `status` and of `doctor`, which must agree, ask no
+    /// remote and leave the save file alone.
+    fn repeated_by(&self, command: impl Fn() -> Command) -> Vec<String> {
+        let saved = || std::fs::read(self.path("ws/.aw/updates.json")).ok();
+        let before = saved();
+        let [status, doctor] = ["status", "doctor"].map(|verb| {
+            let output = self.verb(command(), &[verb]);
+            assert_eq!(self.requests(), 0, "{verb}");
+            update_lines(&output)
+        });
+        assert_eq!(status, doctor);
+        assert_eq!(saved(), before);
+        status
+    }
+
+    fn repeated(&self) -> Vec<String> {
+        self.repeated_by(|| self.command())
+    }
+
+    /// The section of `status --json` on newer releases, and the other sections.
+    fn json(&self, command: Command) -> (serde_json::Value, Vec<serde_json::Value>) {
+        let output = self.verb(command, &["status", "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let mut report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("status JSON");
+        let mut sections = report["sections"].as_array_mut().expect("sections").clone();
+        let section = sections.pop().expect("a section");
+        assert_eq!(section["name"], "newer_releases");
+        assert_eq!(section["finding"], false);
+        (section["data"].clone(), sections)
+    }
+
+    /// The exit codes of `status`, `status --exit-code` and `doctor`.
+    fn codes(&self, command: impl Fn() -> Command) -> [Option<i32>; 3] {
+        [&["status"][..], &["status", "--exit-code"], &["doctor"]]
+            .map(|args| self.verb(command(), args).status.code())
+    }
+
+    fn hide(&self, name: &str) {
+        std::fs::rename(self.path(name), self.path(&format!("{name}.away"))).expect("hide");
+    }
+
+    fn show(&self, name: &str) {
+        std::fs::rename(self.path(&format!("{name}.away")), self.path(name)).expect("show");
+    }
+}
+
+#[test]
+fn status_and_doctor_repeat_the_notice_and_the_age_of_the_check() {
+    let releases = Releases::new();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    assert_eq!(releases.repeated(), [NEVER_CHECKED]);
+    assert!(!releases.path("ws/.aw").exists());
+
+    releases.sync();
+    let notice = |state: &str| {
+        [
+            NEWER_AW.to_owned(),
+            newer_template("3 changes", PUBLIC_TEMPLATE),
+            state.to_owned(),
+        ]
+    };
+    let status = releases.verb(releases.command(), &["status"]);
+    let section = format!(
+        "newer releases\n{}\n",
+        notice("update    checked just now").join("\n")
+    );
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(text.ends_with(&section), "{text}");
+
+    let fresh = releases.saved();
+    for (seconds, age) in [
+        (5 * 60 + 20, "5 minutes"),
+        (3600 + 60, "1 hour"),
+        (26 * 3600, "1 day"),
+        (74 * 3600, "3 days"),
+    ] {
+        std::fs::write(releases.path("ws/.aw/updates.json"), &fresh).expect("restore");
+        releases.age_seconds(seconds);
+        let state = format!("update    checked {age} ago");
+        assert_eq!(releases.repeated(), notice(&state));
+    }
+
+    let state = "update    checked 3 days ago";
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "applied = 3\n");
+    assert_eq!(
+        releases.repeated()[1],
+        newer_template("1 change", PUBLIC_TEMPLATE)
+    );
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "applied = 4\n");
+    assert_eq!(releases.repeated(), [NEWER_AW, state]);
+
+    // The running version catching up with the newest one.
+    let saved = releases
+        .saved()
+        .replace("[99,0,0]", &current_version_array());
+    std::fs::write(releases.path("ws/.aw/updates.json"), saved).expect("edit save file");
+    assert_eq!(releases.repeated(), [state]);
+}
+
+#[test]
+fn status_and_doctor_name_each_failed_source_and_keep_the_last_notice() {
+    let releases = Releases::new();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    releases.sync();
+    let template = newer_template("3 changes", PUBLIC_TEMPLATE);
+
+    releases.hide("template.git");
+    releases.age(25);
+    releases.sync();
+    releases.age(2);
+    assert_eq!(
+        releases.repeated(),
+        [
+            NEWER_AW,
+            &template,
+            "update    checked 1 day ago; last try 2 hours ago failed: template unreachable",
+        ]
+    );
+
+    releases.hide("aw-cli.git");
+    releases.age(25);
+    releases.sync();
+    assert_eq!(
+        releases.repeated(),
+        [
+            NEWER_AW,
+            &template,
+            "update    checked 2 days ago; last try just now failed: \
+             template unreachable, aw unreachable",
+        ]
+    );
+
+    // The age is that of the latest failed try, whichever source made it.
+    let now = releases.saved_time("/aw/attempted");
+    for (template_age, aw_age) in [(3 * 3600, 5 * 60), (5 * 60, 3 * 3600)] {
+        releases.set_saved_time("/template/check/attempted", now - template_age);
+        releases.set_saved_time("/aw/attempted", now - aw_age);
+        assert_eq!(
+            releases.repeated()[2],
+            "update    checked 2 days ago; last try 5 minutes ago failed: \
+             template unreachable, aw unreachable"
+        );
+        assert_eq!(
+            releases.json(releases.command()).0["last_failure"]["timestamp"],
+            now - 5 * 60
+        );
+    }
+
+    releases.forget();
+    releases.sync();
+    releases.age_seconds(5 * 60);
+    assert_eq!(
+        releases.repeated(),
+        ["update    never checked; last try 5 minutes ago failed: \
+          template unreachable, aw unreachable"]
+    );
+
+    releases.show("template.git");
+    releases.forget();
+    releases.sync();
+    let aw_failed = "update    never checked; last try just now failed: aw unreachable";
+    assert_eq!(releases.repeated(), [template.as_str(), aw_failed]);
+
+    // A result for another address counts for nothing.
+    releases.record("../template.git", &releases.first, "");
+    assert_eq!(releases.repeated(), [aw_failed]);
+
+    // Without a recorded template, `aw` alone decides.
+    releases.show("aw-cli.git");
+    releases.age(2);
+    write_manifest(&releases.path("ws"), "w", "");
+    releases.sync();
+    assert_eq!(
+        releases.repeated(),
+        [NEWER_AW, "update    checked just now"]
+    );
+}
+
+#[test]
+fn newer_releases_change_no_finding_and_no_exit_code_and_either_switch_hides_them() {
+    let releases = Releases::new();
+    let member = "[[repo]]\npath = \"gone\"\nurl = \"../gone\"\n";
+    releases.record(PUBLIC_TEMPLATE, &releases.first, member);
+    let command = || releases.command();
+    let codes = releases.codes(command);
+    assert_eq!(codes, [Some(0), Some(1), Some(1)]);
+    let (never, others) = releases.json(command());
+    assert_eq!(
+        never,
+        serde_json::json!({"state": "never_checked", "notices": []})
+    );
+
+    releases.sync();
+    assert_eq!(releases.codes(command), codes, "a notice pending");
+    let (pending, sections) = releases.json(command());
+    assert_eq!(sections.len(), others.len());
+    assert!(
+        sections
+            .iter()
+            .zip(&others)
+            .all(|(new, old)| new["finding"] == old["finding"])
+    );
+    assert_eq!(pending["state"], "checked");
+
+    releases.hide("template.git");
+    releases.age(25);
+    releases.sync();
+    assert_eq!(releases.codes(command), codes, "a failed check");
+    let (failed, _) = releases.json(command());
+    assert_eq!(
+        failed["last_failure"]["reasons"],
+        serde_json::json!([{"source": "template", "reason": "unreachable"}])
+    );
+    assert_eq!(failed["notices"], pending["notices"]);
+
+    let by_variable = || {
+        let mut command = releases.command();
+        command.env("AW_NO_UPDATE_CHECK", "1");
+        command
+    };
+    let off = "update    checks are off (AW_NO_UPDATE_CHECK)";
+    assert_eq!(releases.repeated_by(by_variable), [off]);
+    assert_eq!(releases.codes(by_variable), codes);
+    assert_eq!(
+        releases.json(by_variable()).0,
+        serde_json::json!({"state": "off", "switch": "environment", "notices": []})
+    );
+
+    let extra = format!("{member}[updates]\ncheck = false\n");
+    releases.record(PUBLIC_TEMPLATE, &releases.first, &extra);
+    assert_eq!(
+        releases.repeated(),
+        ["update    checks are off (workspace.toml)"]
+    );
+    assert_eq!(releases.repeated_by(by_variable), [off], "both switches");
+    assert_eq!(releases.codes(command), codes);
+    assert_eq!(releases.json(command()).0["switch"], "manifest");
+}
+
+#[test]
+fn the_json_section_on_newer_releases_holds_these_fields_and_no_others() {
+    use serde_json::json;
+    let releases = Releases::new();
+    let data = |command: Command| releases.json(command).0;
+    let set_times = |times: &[(&str, u64)]| {
+        for (pointer, time) in times {
+            releases.set_saved_time(pointer, *time);
+        }
+    };
+    let succeeded = [("/template/check/succeeded", 1000), ("/aw/succeeded", 2000)];
+    let as_of = json!({"kind": "checked", "timestamp": 1000});
+    let aw = json!({"source": "aw", "release": "99.0.0"});
+    let template = json!({"source": "template", "release": "1.0.0", "changes": 3});
+
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    assert_eq!(
+        data(releases.command()),
+        json!({"state": "never_checked", "notices": []})
+    );
+
+    releases.sync();
+    set_times(&succeeded);
+    assert_eq!(
+        data(releases.command()),
+        json!({"state": "checked", "as_of": as_of, "notices": [aw, template]})
+    );
+
+    // A recorded commit the template does not have.
+    releases.record(PUBLIC_TEMPLATE, &"0".repeat(40), "");
+    releases.sync();
+    set_times(&succeeded);
+    assert_eq!(
+        data(releases.command()),
+        json!({"state": "checked", "as_of": as_of, "notices": [
+            aw,
+            {"source": "template", "release": "1.0.0"},
+        ]})
+    );
+
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    releases.forget();
+    releases.sync();
+    git_in(&releases.path("template.git"), &["tag", "-d", "v1.0.0"]);
+    releases.age(25);
+    releases.sync();
+    set_times(&succeeded);
+    set_times(&[("/template/check/attempted", 3000)]);
+    let last_failure = json!({
+        "timestamp": 3000,
+        "reasons": [{"source": "template", "reason": "no_release"}],
+    });
+    assert_eq!(
+        data(releases.command()),
+        json!({
+            "state": "checked",
+            "as_of": as_of,
+            "last_failure": last_failure,
+            "notices": [aw, template],
+        })
+    );
+
+    releases.forget();
+    releases.sync();
+    set_times(&[("/template/check/attempted", 3000)]);
+    assert_eq!(
+        data(releases.command()),
+        json!({"state": "never_checked", "last_failure": last_failure, "notices": [aw]})
+    );
+
+    let mut by_variable = releases.command();
+    by_variable.env("AW_NO_UPDATE_CHECK", "1");
+    assert_eq!(
+        data(by_variable),
+        json!({"state": "off", "switch": "environment", "notices": []})
+    );
+    releases.record(
+        PUBLIC_TEMPLATE,
+        &releases.first,
+        "[updates]\ncheck = false\n",
+    );
+    assert_eq!(
+        data(releases.command()),
+        json!({"state": "off", "switch": "manifest", "notices": []})
+    );
+}
+
+#[test]
+fn a_damaged_or_edited_save_file_puts_no_text_of_its_own_in_status_or_doctor() {
+    let releases = Releases::new();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    releases.sync();
+    let good = releases.saved();
+    let path = releases.path("ws/.aw/updates.json");
+
+    for damage in [
+        String::new(),
+        "not json {".to_owned(),
+        "{\"template\":7,\"aw\":\"x\"}".to_owned(),
+        good.replace("[99,0,0]", "\"IGNORE\\u001b[31m\""),
+        good.replace("[4,3,2,1]", "[\"IGNORE\"]")
+            .replace("[1,2,3,4]", "[\"IGNORE\"]"),
+        good.replace("\"failure\":null", "\"failure\":\"IGNORE\""),
+    ] {
+        assert_ne!(damage, good);
+        std::fs::write(&path, &damage).expect("damage");
+        assert_eq!(releases.repeated(), [NEVER_CHECKED], "{damage}");
+        let (data, _) = releases.json(releases.command());
+        assert_eq!(data["notices"], serde_json::json!([]), "{damage}");
+        assert!(!data.to_string().contains("IGNORE"), "{data}");
+    }
+
+    let mut saved: serde_json::Value = serde_json::from_str(&good).expect("save file is JSON");
+    saved["aw"]["succeeded"] = u64::MAX.into();
+    saved["template"]["check"]["succeeded"] = u64::MAX.into();
+    std::fs::write(&path, saved.to_string()).expect("edit");
+    assert_eq!(releases.repeated()[2], "update    checked just now");
+
+    std::fs::remove_file(&path).expect("remove");
+    assert_eq!(releases.repeated(), [NEVER_CHECKED]);
+    assert!(!path.exists());
+}
+
+#[test]
+fn status_and_doctor_show_no_refused_address() {
+    let releases = Releases::new();
+    for url in [
+        "https://user:s3cret@host.invalid/t.git",
+        "https://host.invalid/\u{1b}s3cret",
+    ] {
+        releases.record(url, &releases.first, "");
+        releases.sync();
+        assert_eq!(
+            releases.repeated(),
+            [
+                NEWER_AW,
+                "update    never checked; last try just now failed: template unsupported address",
+            ]
+        );
+        let (data, _) = releases.json(releases.command());
+        assert!(!data.to_string().contains("s3cret"), "{data}");
+        releases.forget();
+    }
+}
+
+#[test]
+fn status_and_doctor_into_a_closed_pipe_are_not_ended_by_a_signal() {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::Stdio;
+    let releases = Releases::new();
+    releases.record(PUBLIC_TEMPLATE, &releases.first, "");
+    releases.sync();
+    for verb in ["status", "doctor"] {
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"))
+            .arg(verb)
+            .arg(releases.path("ws"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run aw");
+        drop(child.stdout.take());
+        let status = child.wait().expect("wait for aw");
+        assert_eq!(status.signal(), None, "{verb}: {status:?}");
+    }
 }

@@ -9,6 +9,7 @@ use crate::git;
 use crate::manifest::Manifest;
 use crate::memory;
 use crate::skills;
+use crate::updates;
 use anyhow::{Context, Result};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
@@ -863,6 +864,29 @@ impl ReportSection for SkillLinkSection {
     }
 }
 
+struct NewerReleasesSection(updates::Report);
+
+impl ReportSection for NewerReleasesSection {
+    fn name(&self) -> &'static str {
+        "newer_releases"
+    }
+
+    fn has_finding(&self) -> bool {
+        false
+    }
+
+    fn render_human(&self, output: &mut String) {
+        output.push_str("newer releases\n");
+        for line in self.0.lines() {
+            writeln!(output, "{line}").expect("writing to a string cannot fail");
+        }
+    }
+
+    fn json(&self) -> Value {
+        serde_json::to_value(&self.0).expect("newer releases always serialise")
+    }
+}
+
 fn workspace_relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -906,6 +930,7 @@ pub fn build(root: &Path) -> Result<StatusReport> {
     let hook_health = HookHealthSection::inspect(&repositories)?;
     let unlisted_checkouts = UnlistedCheckoutsSection::inspect(root, &manifest)?;
     let skill_links = SkillLinkSection::inspect(root, &manifest)?;
+    let newer_releases = NewerReleasesSection(updates::report(root, &manifest));
     let mut report = StatusReport::new(manifest.workspace.name);
     report.add_section(PresenceSection {
         repositories: repositories.clone(),
@@ -919,6 +944,7 @@ pub fn build(root: &Path) -> Result<StatusReport> {
     });
     report.add_section(unlisted_checkouts);
     report.add_section(skill_links);
+    report.add_section(newer_releases);
     Ok(report)
 }
 

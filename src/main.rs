@@ -25,7 +25,7 @@ mod updates;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use manifest::Manifest;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -86,8 +86,9 @@ enum Verb {
     /// Exits non-zero when any fetch fails, the layer's included.
     ///
     /// Also checks about once a day for a newer `aw` and newer template changes,
-    /// and says when there are any. `AW_NO_UPDATE_CHECK=1`, or `check = false`
-    /// under `[updates]` in `workspace.toml`, turns this off.
+    /// and says when there are any. `aw status` and `aw doctor` repeat what was
+    /// found. `AW_NO_UPDATE_CHECK=1`, or `check = false` under `[updates]` in
+    /// `workspace.toml`, turns this off.
     Sync {
         /// Repositories to fetch at once. 0 or 1 fetches sequentially.
         /// Overrides `sync.concurrency` in the manifest.
@@ -632,6 +633,12 @@ fn doctor(root: &Path) -> Result<bool> {
     );
     for path in &dangling {
         println!("{}", reporting::doctor_dangling_link(path));
+    }
+
+    let mut stdout = std::io::stdout();
+    for line in updates::report(root, &manifest).lines() {
+        // `println!` panics on a closed pipe, which would change the exit code.
+        let _ = writeln!(stdout, "{line}");
     }
 
     Ok(ok)

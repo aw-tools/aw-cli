@@ -857,6 +857,32 @@ assert "doctor reports no failures" "$(grep -c '^FAIL' "$WORK/doctor.log")" 0
 assert "doctor passes the workspace hook check" \
 	"$(grep -c '^PASS  pre-commit hook.*core\.hooksPath = \.githooks' "$WORK/doctor.log")" 1
 
+# Newer releases are no finding: doctor exits 0 in every state of the check.
+# `doctor` only reads the save file, so no remote is asked here.
+doctor_releases() { # label, AW_NO_UPDATE_CHECK, expected update line
+	if AW_NO_UPDATE_CHECK="$2" "$AW" doctor "$WORK/demo.workspace" \
+		>"$WORK/doctor-releases.log" 2>&1; then
+		CODE=0
+	else
+		CODE=$?
+	fi
+	assert "doctor exits zero with $1" "$CODE" 0
+	assert "doctor says what it knows with $1" \
+		"$(grep -Fxc "$3" "$WORK/doctor-releases.log")" 1
+}
+SAVE="$WORK/demo.workspace/.aw/updates.json"
+NOW="$(date +%s)"
+doctor_releases "no result saved" '' 'update    never checked, run aw sync'
+printf '{"template":null,"aw":{"succeeded":%s,"result":[99,0,0]}}' "$NOW" >"$SAVE"
+# The template's address has no result, so it has never been checked.
+doctor_releases "a notice pending" '' \
+	"update    aw 99.0.0 is available, this is $("$AW" --version | cut -d' ' -f2)"
+printf '{"template":null,"aw":{"attempted":%s,"failure":"timed_out"}}' "$NOW" >"$SAVE"
+doctor_releases "a failed check" '' \
+	'update    never checked; last try just now failed: aw timed out'
+doctor_releases "checks off" 1 'update    checks are off (AW_NO_UPDATE_CHECK)'
+rm "$SAVE"
+
 # A configured source directory that does not exist is a typo the operator must
 # see, so doctor reports it as a finding.
 sed 's|skills = { dirs = \["src"\] }|skills = { dirs = ["src", "absent"] }|' \

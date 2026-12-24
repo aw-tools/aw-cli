@@ -301,11 +301,49 @@ pub fn update_template_unknown([major, minor, patch]: [u64; 3]) -> String {
 
 /// Each failure is the source that failed and why.
 pub fn update_check_failed(failures: &[(&str, &str)]) -> String {
+    format!("update    check failed: {}", source_failures(failures))
+}
+
+fn source_failures(failures: &[(&str, &str)]) -> String {
     let failures: Vec<String> = failures
         .iter()
         .map(|(source, why)| format!("{source} {why}"))
         .collect();
-    format!("update    check failed: {}", failures.join(", "))
+    failures.join(", ")
+}
+
+pub fn update_checks_off(switch: &str) -> String {
+    format!("update    checks are off ({switch})")
+}
+
+/// Ages are in seconds: since the last success, and since the latest failed
+/// attempt with what failed.
+pub fn update_state(succeeded: Option<u64>, failed: Option<(u64, &[(&str, &str)])>) -> String {
+    let checked = succeeded.map_or_else(
+        || "never checked".to_owned(),
+        |age| format!("checked {}", age_in_words(age)),
+    );
+    let rest = match failed {
+        Some((age, failures)) => format!(
+            "; last try {} failed: {}",
+            age_in_words(age),
+            source_failures(failures)
+        ),
+        None if succeeded.is_none() => ", run aw sync".to_owned(),
+        None => String::new(),
+    };
+    format!("update    {checked}{rest}")
+}
+
+fn age_in_words(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        0..=59 => return "just now".to_owned(),
+        60..=3_599 => (seconds / 60, "minute"),
+        3_600..=86_399 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
 }
 
 pub fn fast_forward_workspace(name: &str) -> String {
@@ -698,6 +736,22 @@ mod tests {
             ),
             "  \"##\" -> nothing, 1 change in verdicts/1.md entry 1; verdicts/2.md"
         );
+    }
+
+    #[test]
+    fn an_age_is_in_whole_units_rounded_down() {
+        for (seconds, words) in [
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1 minute ago"),
+            (3_599, "59 minutes ago"),
+            (3_600, "1 hour ago"),
+            (86_399, "23 hours ago"),
+            (86_400, "1 day ago"),
+            (3 * 86_400 + 86_399, "3 days ago"),
+        ] {
+            assert_eq!(age_in_words(seconds), words);
+        }
     }
 
     #[test]
