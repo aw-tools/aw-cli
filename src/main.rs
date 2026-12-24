@@ -51,7 +51,9 @@ enum Verb {
         #[arg(long)]
         name: Option<String>,
         /// Template URL or local path, optionally followed by `@ref`. A remote
-        /// URL without a ref seeds from its latest stable vX.Y.Z tag.
+        /// URL without a ref seeds from its latest stable vX.Y.Z tag. Give a
+        /// local path as an absolute one: `aw sync` looks a relative one up
+        /// from the workspace folder.
         #[arg(long)]
         template: Option<String>,
         /// Use a template other than the default without asking first. Without

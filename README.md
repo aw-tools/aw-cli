@@ -86,9 +86,11 @@ aw bootstrap
 `aw init` clones the
 [workspace template](https://github.com/aw-tools/workspace.template) at its
 latest stable release and lays it out under the directory you name. Pass
-`--template <url>@<ref>` to seed from another template or another ref. Then
-`aw bootstrap` clones every repository the manifest lists and links the agent
-skills. The guide's third chapter walks through the first session.
+`--template <url>@<ref>` to seed from another template or another ref. Give a
+local template as an absolute path: `aw sync` looks a relative one up from the
+workspace folder. Then `aw bootstrap` clones every repository the manifest lists
+and links the agent skills. The guide's third chapter walks through the first
+session.
 
 ## Contributing
 
