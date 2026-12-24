@@ -477,9 +477,15 @@ pub fn validate_template(root: &Path, url: &str, reference: &str, sha: &str) -> 
 }
 
 /// Add immutable template provenance without reserialising the human-edited
-/// manifest. A repeat init from the same source is a no-op; a conflicting
-/// source is rejected rather than rewriting history.
-pub fn record_template(root: &Path, url: &str, reference: &str, sha: &str) -> Result<Manifest> {
+/// manifest, with `applied` when given. A repeat init from the same source is a
+/// no-op; a conflicting source is rejected rather than rewriting history.
+pub fn record_template(
+    root: &Path,
+    url: &str,
+    reference: &str,
+    sha: &str,
+    applied: Option<i64>,
+) -> Result<Manifest> {
     let path = root.join(FILENAME);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -525,8 +531,9 @@ pub fn record_template(root: &Path, url: &str, reference: &str, sha: &str) -> Re
 
     let quote = |value: &str| toml::Value::String(value.to_owned()).to_string();
     let revision = crate::lint::REVISION;
+    let applied = applied.map_or_else(String::new, |number| format!("applied = {number}\n"));
     let provenance = format!(
-        "[template]\nurl = {}\nref = {}\nsha = {}\ncontract = {revision}\n{moved}\n",
+        "[template]\nurl = {}\nref = {}\nsha = {}\n{applied}contract = {revision}\n{moved}\n",
         quote(url),
         quote(reference),
         quote(sha)

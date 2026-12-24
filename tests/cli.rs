@@ -6,6 +6,7 @@
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fmt::Write as _;
 use std::path::Path;
 
 /// A fresh `aw` invocation.
@@ -289,6 +290,149 @@ fn init_again_over_recorded_provenance_leaves_the_manifest_unchanged() {
     let second = std::fs::read_to_string(target.join("workspace.toml")).expect("manifest");
     assert_eq!(second, first);
     assert_eq!(second.matches("proposals").count(), 1, "{second}");
+}
+
+// --- init: the applied changelog entry --------------------------------------
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?} succeeds");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn write_changelog(template: &Path, numbers: &[u32]) {
+    let mut text = "# Changelog\n\n## Entries\n\n".to_owned();
+    for number in numbers {
+        writeln!(text, "### {number} \u{2014} Change\n").expect("write to a string");
+    }
+    std::fs::write(template.join("CHANGELOG.md"), text).expect("write changelog");
+}
+
+fn commit_all(template: &Path) {
+    git_in(template, &["add", "-A", "--force"]);
+    git_in(template, &["commit", "-qm", "change"]);
+}
+
+/// A local template that keeps its `CHANGELOG.md` out of workspaces.
+fn template_with_changelog(root: &Path, numbers: &[u32]) -> std::path::PathBuf {
+    let seed = local_template(root);
+    std::fs::write(seed.join(".seedignore"), "CHANGELOG.md\n").expect("seedignore");
+    write_changelog(&seed, numbers);
+    commit_all(&seed);
+    seed
+}
+
+fn at(template: &Path, reference: &str) -> std::path::PathBuf {
+    format!("{}@{reference}", template.display()).into()
+}
+
+fn applied_lines(target: &Path) -> Vec<String> {
+    std::fs::read_to_string(target.join("workspace.toml"))
+        .expect("manifest")
+        .lines()
+        .filter(|line| line.starts_with("applied"))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[test]
+fn init_records_the_newest_entry_at_the_commit_it_seeds_from() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let template = template_with_changelog(temp.path(), &[2, 11, 9]);
+    git_in(&template, &["tag", "-a", "-m", "v1", "v1.0.0"]);
+    git_in(&template, &["switch", "-qc", "next"]);
+    write_changelog(&template, &[14, 11]);
+    commit_all(&template);
+    let commit = git_in(&template, &["rev-parse", "HEAD"]);
+    git_in(&template, &["switch", "-q", "main"]);
+    write_changelog(&template, &[20]);
+    commit_all(&template);
+    write_changelog(&template, &[30]);
+
+    for (case, source, expected) in [
+        ("tag", at(&template, "v1.0.0"), 11),
+        ("branch", at(&template, "next"), 14),
+        ("commit", at(&template, &commit), 14),
+        ("local path", template.clone(), 20),
+    ] {
+        let target = temp.path().join(case);
+        init_from(&source, &target).success();
+        assert_eq!(
+            applied_lines(&target),
+            [format!("applied = {expected}")],
+            "{case}"
+        );
+        assert!(!target.join("CHANGELOG.md").exists(), "{case}");
+    }
+}
+
+#[test]
+fn init_records_zero_for_a_changelog_without_entries() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let template = template_with_changelog(temp.path(), &[]);
+    let target = temp.path().join("demo.workspace");
+    init_from(&template, &target).success();
+    assert_eq!(applied_lines(&target), ["applied = 0"]);
+}
+
+#[test]
+fn init_from_a_template_without_a_changelog_writes_no_applied() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let template = local_template(temp.path());
+    let target = temp.path().join("demo.workspace");
+    init_from(&template, &target).success();
+    assert_eq!(applied_lines(&target), Vec::<String>::new());
+}
+
+#[test]
+fn init_over_a_kept_file_writes_no_applied() {
+    for (file, content) in [
+        ("garden.yaml", "garden: {}\n# mine\n"),
+        (".githooks", "not a directory\n"),
+        ("workspace.toml", "[workspace]\nname = \"mine\"\n"),
+    ] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let template = template_with_changelog(temp.path(), &[3]);
+        let target = temp.path().join("demo.workspace");
+        std::fs::create_dir(&target).expect("target");
+        std::fs::write(target.join(file), content).expect("existing file");
+        init_from(&template, &target).success();
+        assert_eq!(applied_lines(&target), Vec::<String>::new(), "{file}");
+    }
+}
+
+#[test]
+fn init_again_changes_nothing_whatever_applied_records() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let template = template_with_changelog(temp.path(), &[3]);
+    let target = temp.path().join("demo.workspace");
+    init_from(&template, &target).success();
+    let manifest = target.join("workspace.toml");
+    let first = std::fs::read_to_string(&manifest).expect("manifest");
+    for recorded in ["applied = 3\n", "applied = 1\n", "applied = 8\n", ""] {
+        let edited = first.replace("applied = 3\n", recorded);
+        std::fs::write(&manifest, &edited).expect("edit manifest");
+        init_from(&template, &target).success();
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("manifest"),
+            edited
+        );
+    }
 }
 
 // --- adopt: rejection paths -------------------------------------------------

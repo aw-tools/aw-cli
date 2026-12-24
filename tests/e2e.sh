@@ -71,6 +71,7 @@ cat >"$WORK/seed-template/.gitignore" <<'EOF'
 !conflicting-source.txt
 !.seedignore
 !CONTRACT.md
+!CHANGELOG.md
 !.github/
 !.github/**
 !bin/
@@ -101,9 +102,11 @@ echo '#!/bin/sh' >"$WORK/seed-template/bin/bootstrap"
 chmod +x "$WORK/seed-template/bin/bootstrap"
 echo 'name: template-ci' >"$WORK/seed-template/.github/workflows/ci.yml"
 echo 'template contract' >"$WORK/seed-template/CONTRACT.md"
+printf '## Entries\n\n### 2 - Second\n\n### 1 - First\n' >"$WORK/seed-template/CHANGELOG.md"
 cat >"$WORK/seed-template/.seedignore" <<'EOF'
 .github/
 CONTRACT.md
+CHANGELOG.md
 .seedignore
 EOF
 git -C "$WORK/seed-template" add -A
@@ -326,6 +329,14 @@ assert "init honours seedignore file patterns" \
 	"$([ -e "$WORK/demo.workspace/CONTRACT.md" ] && echo present || echo absent)" absent
 assert "init removes seedignore itself" \
 	"$([ -e "$WORK/demo.workspace/.seedignore" ] && echo present || echo absent)" absent
+assert "init leaves the template changelog out" \
+	"$([ -e "$WORK/demo.workspace/CHANGELOG.md" ] && echo present || echo absent)" absent
+assert "init over a kept file records no applied entry" \
+	"$(grep -c '^applied' "$WORK/demo.workspace/workspace.toml")" 0
+"$AW" init --trust-template --template "$WORK/origins/template.git@fixture-v1" \
+	"$WORK/fresh.workspace" >"$WORK/fresh-init.log" 2>&1
+assert "a new workspace records the newest changelog entry" \
+	"$(grep '^applied' "$WORK/fresh.workspace/workspace.toml")" "applied = 2"
 assert "init propagates formatting configuration" \
 	"$([ -f "$WORK/demo.workspace/.editorconfig" ] && echo yes)" yes
 assert "init preserves executable modes" \

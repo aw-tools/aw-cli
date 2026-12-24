@@ -6,6 +6,11 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `aw init` records the newest template change a new workspace already holds, as
+  `applied` in `workspace.toml` (#88)
+
 ## [0.7.1] - 2026-11-13
 
 ### Fixed
