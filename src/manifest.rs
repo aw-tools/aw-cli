@@ -25,6 +25,8 @@ pub struct Manifest {
     pub identity: Option<Identity>,
     #[serde(default)]
     pub sync: Option<Sync>,
+    #[serde(default)]
+    pub updates: Option<Updates>,
     #[serde(default, rename = "repo")]
     pub repos: Vec<Repo>,
 }
@@ -42,6 +44,9 @@ pub struct TemplateBlock {
     #[serde(rename = "ref")]
     reference: Option<String>,
     sha: Option<String>,
+    /// The newest template changelog entry the workspace holds. Raw so a wrong
+    /// type does not fail every verb.
+    pub applied: Option<toml::Value>,
     /// The conformance-suite revision the workspace conforms to. Kept as a raw
     /// value so a wrong type is `aw lint`'s refusal, not every verb's.
     pub contract: Option<toml::Value>,
@@ -84,6 +89,14 @@ pub struct Sync {
     /// How many repositories to fetch at once. `0` and `1` both mean
     /// sequential. Overridden by `--concurrency` on the command line.
     pub concurrency: Option<usize>,
+}
+
+/// Workspace-wide settings for the check for newer releases.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Updates {
+    /// `false` stops both the check and the notice.
+    pub check: Option<bool>,
 }
 
 /// Repository-local git identity, applied to every managed repository.
@@ -531,9 +544,9 @@ pub fn record_template(
 
     let quote = |value: &str| toml::Value::String(value.to_owned()).to_string();
     let revision = crate::lint::REVISION;
-    let applied = applied.map_or_else(String::new, |number| format!("applied = {number}\n"));
+    let applied_line = applied.map_or_else(String::new, |number| format!("applied = {number}\n"));
     let provenance = format!(
-        "[template]\nurl = {}\nref = {}\nsha = {}\n{applied}contract = {revision}\n{moved}\n",
+        "[template]\nurl = {}\nref = {}\nsha = {}\n{applied_line}contract = {revision}\n{moved}\n",
         quote(url),
         quote(reference),
         quote(sha)
@@ -544,6 +557,7 @@ pub fn record_template(
         url: Some(url.to_owned()),
         reference: Some(reference.to_owned()),
         sha: Some(sha.to_owned()),
+        applied: applied.map(toml::Value::Integer),
         contract: Some(toml::Value::Integer(revision)),
         proposals: proposals.map(toml::Spanned::into_inner),
     });
@@ -730,7 +744,7 @@ fn manifest_marker(dir: &Path) -> Result<bool> {
 /// A line break inside a quoted YAML scalar folds to a space or breaks the file,
 /// so refusing only `\n` would still let `\r` and others through.
 /// The error names the position, never the value: a url may embed a token.
-fn check_printable(field: &str, value: &str) -> Result<()> {
+pub fn check_printable(field: &str, value: &str) -> Result<()> {
     if let Some(position) = value.chars().position(char::is_control) {
         anyhow::bail!(
             "{field} contains a control character at position {}; manifest values must be printable text",

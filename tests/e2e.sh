@@ -10,6 +10,9 @@
 # shellcheck disable=SC2016,SC2030,SC2031,SC2329
 set -eu
 
+# `aw sync` must not ask the public repositories for newer releases.
+export AW_NO_UPDATE_CHECK=1
+
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 AW="$REPO/target/debug/aw"
 WORK="$REPO/tmp/e2e"

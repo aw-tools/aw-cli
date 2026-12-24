@@ -7,7 +7,8 @@ permissions, has no network listener, no daemon and no authentication. Its only
 network activity is the `git` it spawns: cloning a template on `aw init`,
 cloning and fetching managed repositories on `aw bootstrap`, `aw sync` and
 `aw fast-forward`, asking origin for its default branch on `aw fast-forward`,
-and probing remotes on `aw doctor`.
+probing remotes on `aw doctor`, and checking for newer releases of the template
+and of `aw` on `aw sync`.
 
 The primary threats are:
 
@@ -41,6 +42,7 @@ The primary threats are:
 | Template contents (`aw init`) | Untrusted until the user reads                               | Not executed by `aw init`; a template other than the default is listed and confirmed first (see the threat model)               |
 | Manifest (`workspace.toml`)   | Partially trusted (seeded by the template, then user-edited) | TOML parsing via `serde`; repository paths must stay inside the workspace; values reach `git` as arguments and `garden` escaped |
 | Git and garden output         | Trusted (local tools)                                        | Parsed for reporting only                                                                                                       |
+| Release tags and changelog    | Untrusted                                                    | Read by `aw sync` over HTTPS, HTTP, SSH or local paths; only numbers parsed from them are saved or shown                        |
 
 ## Security measures
 

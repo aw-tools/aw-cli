@@ -20,6 +20,7 @@ mod skills;
 mod status;
 mod sync;
 mod template;
+mod updates;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -50,7 +51,9 @@ enum Verb {
         #[arg(long)]
         name: Option<String>,
         /// Template URL or local path, optionally followed by `@ref`. A remote
-        /// URL without a ref seeds from its latest stable vX.Y.Z tag.
+        /// URL without a ref seeds from its latest stable vX.Y.Z tag. Give a
+        /// local path as an absolute one: `aw sync` looks a relative one up
+        /// from the workspace folder.
         #[arg(long)]
         template: Option<String>,
         /// Use a template other than the default without asking first. Without
@@ -81,6 +84,10 @@ enum Verb {
     },
     /// Fetch the workspace layer and managed repositories, and report changes.
     /// Exits non-zero when any fetch fails, the layer's included.
+    ///
+    /// Also checks about once a day for a newer `aw` and newer template changes,
+    /// and says when there are any. `AW_NO_UPDATE_CHECK=1`, or `check = false`
+    /// under `[updates]` in `workspace.toml`, turns this off.
     Sync {
         /// Repositories to fetch at once. 0 or 1 fetches sequentially.
         /// Overrides `sync.concurrency` in the manifest.

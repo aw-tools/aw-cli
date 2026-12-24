@@ -71,6 +71,10 @@ so both must be on your `PATH`. `aw doctor` reports what is missing.
 
 `aw --help` and `aw <command> --help` describe each option.
 
+About once a day, `aw sync` checks for a newer `aw` and newer template changes,
+and says when there are any. To turn that off, set `check = false` under
+`[updates]` in `workspace.toml`, or set `AW_NO_UPDATE_CHECK=1`.
+
 ## Start a workspace
 
 ```sh
@@ -82,9 +86,11 @@ aw bootstrap
 `aw init` clones the
 [workspace template](https://github.com/aw-tools/workspace.template) at its
 latest stable release and lays it out under the directory you name. Pass
-`--template <url>@<ref>` to seed from another template or another ref. Then
-`aw bootstrap` clones every repository the manifest lists and links the agent
-skills. The guide's third chapter walks through the first session.
+`--template <url>@<ref>` to seed from another template or another ref. Give a
+local template as an absolute path: `aw sync` looks a relative one up from the
+workspace folder. Then `aw bootstrap` clones every repository the manifest lists
+and links the agent skills. The guide's third chapter walks through the first
+session.
 
 ## Contributing
 

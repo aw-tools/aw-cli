@@ -337,8 +337,9 @@ gh release edit v0.1.0 --notes-file notice.md
 
 The install instructions point at `latest` and need no change. Homebrew serves
 the withdrawn version until the next bump, or until you revert its formula
-commit in `aw-tools/homebrew-tap`. Edit `CHANGELOG.md` after the fact only when
-the defect put data or security at risk.
+commit in `aw-tools/homebrew-tap`. `aw sync` reads tags, so it names the
+withdrawn version until the fix is tagged. Edit `CHANGELOG.md` after the fact
+only when the defect put data or security at risk.
 
 ## Auditability
 

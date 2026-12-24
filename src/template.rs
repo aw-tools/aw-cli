@@ -32,6 +32,16 @@ pub fn same_source(a: &str, b: &str) -> bool {
     a == b || (is_default(a) && is_default(b))
 }
 
+/// The address to read a recorded template from: the previous default is read
+/// over HTTPS, which needs no key.
+pub fn read_address(url: &str) -> &str {
+    if url == PREVIOUS_DEFAULT_URL {
+        DEFAULT_URL
+    } else {
+        url
+    }
+}
+
 /// Which commit of a template to seed from.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Reference {
@@ -88,7 +98,7 @@ impl Source {
     }
 }
 
-fn reject_http_credentials(spec: &str) -> Result<()> {
+pub fn reject_http_credentials(spec: &str) -> Result<()> {
     let Some((scheme, after_scheme)) = spec.split_once("://") else {
         return Ok(());
     };
@@ -160,8 +170,17 @@ pub fn prepare(source: &Source) -> Result<Prepared> {
     })
 }
 
+/// The newest changelog entry at `sha`, 0 when the file holds none; `None` when
+/// the commit has no `CHANGELOG.md`.
 fn newest_entry(dir: &Path, sha: &str) -> Result<Option<i64>> {
-    let Some(mut bytes) = git::read_file_at(dir, sha, "CHANGELOG.md", CHANGELOG_LIMIT + 1)? else {
+    Ok(entries_at(dir, sha, &[])?.map(|entries| entries.into_iter().max().unwrap_or(0)))
+}
+
+/// The changelog entry numbers at `sha`, or `None` when the commit has no
+/// `CHANGELOG.md`. Git runs without the environment variables `unset` names.
+pub fn entries_at(dir: &Path, sha: &str, unset: &[String]) -> Result<Option<Vec<i64>>> {
+    let limit = CHANGELOG_LIMIT + 1;
+    let Some(mut bytes) = git::read_file_at(dir, sha, "CHANGELOG.md", limit, unset)? else {
         return Ok(None);
     };
     // A heading cut at the limit would read as a different number.
@@ -169,8 +188,7 @@ fn newest_entry(dir: &Path, sha: &str) -> Result<Option<i64>> {
         let complete = bytes.iter().rposition(|&byte| byte == b'\n');
         bytes.truncate(complete.map_or(0, |at| at + 1));
     }
-    let entries = changelog_entries(&String::from_utf8_lossy(&bytes));
-    Ok(Some(entries.into_iter().max().unwrap_or(0)))
+    Ok(Some(changelog_entries(&String::from_utf8_lossy(&bytes))))
 }
 
 /// The entry numbers of a template changelog, read as the template's
@@ -217,13 +235,13 @@ fn latest_stable_tag(url: &str, dir: &Path) -> Result<String> {
 /// Pick the highest `vMAJOR.MINOR.PATCH` tag. Anything else — a pre-release
 /// suffix, build metadata, a missing `v`, a leading zero — is not a stable
 /// release and is skipped.
-fn pick_latest_stable<'a>(tags: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub fn pick_latest_stable<'a>(tags: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     tags.filter_map(|tag| stable_version(tag).map(|version| (version, tag)))
         .max()
         .map(|(_, tag)| tag)
 }
 
-fn stable_version(tag: &str) -> Option<(u64, u64, u64)> {
+pub fn stable_version(tag: &str) -> Option<(u64, u64, u64)> {
     let mut parts = tag.strip_prefix('v')?.split('.');
     let major = plain_number(parts.next()?)?;
     let minor = plain_number(parts.next()?)?;

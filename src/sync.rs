@@ -5,9 +5,10 @@ use crate::git::FetchOutcome;
 use crate::{
     garden, git,
     manifest::{self, Manifest},
-    reporting, skills,
+    reporting, skills, updates,
 };
 use anyhow::Result;
+use std::io::Write as _;
 use std::path::Path;
 
 /// Name the workspace root reports under, matching `aw status`'s own label for
@@ -17,7 +18,8 @@ const WORKSPACE_LABEL: &str = "workspace";
 /// Fetch the workspace layer and every present member, and re-run skill
 /// linking, without changing any working tree or checked-out commit.
 ///
-/// Fetches run concurrently, through the shared pool in `fetch`.
+/// Fetches run concurrently, through the shared pool in `fetch`, with the
+/// check for newer releases beside them.
 pub fn run(root: &Path, concurrency: Option<usize>) -> Result<bool> {
     let manifest = Manifest::load(root)?;
     println!("{}", reporting::sync_workspace(&manifest.workspace.name));
@@ -28,9 +30,17 @@ pub fn run(root: &Path, concurrency: Option<usize>) -> Result<bool> {
     );
     let tasks = plan(root, &manifest)?;
     let mut tally = Tally::default();
-    for count in fetch::run(&tasks, concurrency, |label, layer, outcome| {
-        Ok(report_fetch(label, *layer, &outcome))
-    })? {
+    let (counts, update_lines) = std::thread::scope(|scope| {
+        let check = scope.spawn(|| updates::run(root, &manifest));
+        let counts = fetch::run(&tasks, concurrency, |label, layer, outcome| {
+            Ok(report_fetch(label, *layer, &outcome))
+        });
+        let waiting = (!updates::is_off(&manifest)).then(reporting::sync_awaiting_updates);
+        let lines = fetch::join_after(check, waiting.as_deref());
+        (counts, lines.unwrap_or_default())
+    });
+    let _update_lines = PrintOnDrop(update_lines);
+    for count in counts? {
         tally.add(count);
     }
 
@@ -75,6 +85,19 @@ pub fn run(root: &Path, concurrency: Option<usize>) -> Result<bool> {
         )
     );
     Ok(tally.failed == 0 && !tally.layer_failed)
+}
+
+/// Lines printed on the way out, also when a later step of the run fails.
+struct PrintOnDrop(Vec<String>);
+
+impl Drop for PrintOnDrop {
+    fn drop(&mut self) {
+        let mut stdout = std::io::stdout();
+        for line in &self.0 {
+            // `println!` panics on a closed pipe, which aborts during unwinding.
+            let _ = writeln!(stdout, "{line}");
+        }
+    }
 }
 
 /// What a finished task contributes to the run's tallies. The layer is counted
