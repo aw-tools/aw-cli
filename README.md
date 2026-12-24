@@ -71,9 +71,9 @@ so both must be on your `PATH`. `aw doctor` reports what is missing.
 
 `aw --help` and `aw <command> --help` describe each option.
 
-About once a day, `aw sync` checks for a newer `aw` and template release, and
-says when there is one. To turn that off, set `check = false` under `[updates]`
-in `workspace.toml`, or set `AW_NO_UPDATE_CHECK=1`.
+About once a day, `aw sync` checks for a newer `aw` and newer template changes,
+and says when there are any. To turn that off, set `check = false` under
+`[updates]` in `workspace.toml`, or set `AW_NO_UPDATE_CHECK=1`.
 
 ## Start a workspace
 
