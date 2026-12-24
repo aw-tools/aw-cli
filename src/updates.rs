@@ -1,9 +1,9 @@
 //! The check for newer releases of `aw` and of the workspace's template, the
-//! save file it keeps, and the notice read from it.
+//! save file it keeps, and the notice and state read from it.
 
 use crate::manifest::{self, Manifest};
 use crate::{git, reporting, template};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::fs::File;
 use std::io::Read as _;
 use std::net::Ipv6Addr;
@@ -32,7 +32,7 @@ pub type Version = [u64; 3];
 /// Why a check failed. Remote text never reaches the user: it only picks one of
 /// these.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "snake_case")]
 enum Failure {
     Unreachable,
     TimedOut,
@@ -140,9 +140,7 @@ pub fn run(root: &Path, manifest: &Manifest) -> Vec<String> {
                 check: Check::default(),
             })
     });
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
+    let now = now();
     let template_due = saved
         .template
         .as_ref()
@@ -208,17 +206,63 @@ pub fn load(root: &Path) -> Saved {
         .unwrap_or_default()
 }
 
-/// The notice lines, `aw` first. `applied` and the running version are read
-/// here, not from the save file, so a line goes once the work is done.
+/// The notice lines, `aw` first.
 pub fn notice(saved: &Saved, manifest: &Manifest) -> Vec<String> {
-    let mut lines = Vec::new();
-    if is_off(manifest) {
-        return lines;
+    notices(saved, manifest).iter().map(Notice::line).collect()
+}
+
+/// A newer release the workspace has yet to take.
+#[derive(Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+enum Notice {
+    Aw {
+        #[serde(serialize_with = "dotted")]
+        release: Version,
+    },
+    Template {
+        #[serde(serialize_with = "dotted")]
+        release: Version,
+        /// `None` when the starting point is unknown.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        changes: Option<usize>,
+        #[serde(skip)]
+        url: String,
+    },
+}
+
+impl Notice {
+    fn line(&self) -> String {
+        match self {
+            Self::Aw { release } => reporting::update_aw(*release, env!("CARGO_PKG_VERSION")),
+            Self::Template {
+                release,
+                changes: Some(count),
+                url,
+            } => reporting::update_template(*release, *count, url),
+            Self::Template {
+                release,
+                changes: None,
+                ..
+            } => reporting::update_template_unknown(*release),
+        }
     }
-    let running = env!("CARGO_PKG_VERSION");
-    if let Some(newest) = saved.aw.result {
-        if is_newer(newest, running) {
-            lines.push(reporting::update_aw(newest, running));
+}
+
+fn dotted<S: Serializer>(release: &Version, serializer: S) -> Result<S::Ok, S::Error> {
+    let [major, minor, patch] = release;
+    serializer.collect_str(&format_args!("{major}.{minor}.{patch}"))
+}
+
+/// `applied` and the running version are read here, not from the save file, so
+/// a notice goes once the work is done.
+fn notices(saved: &Saved, manifest: &Manifest) -> Vec<Notice> {
+    let mut notices = Vec::new();
+    if is_off(manifest) {
+        return notices;
+    }
+    if let Some(release) = saved.aw.result {
+        if is_newer(release, env!("CARGO_PKG_VERSION")) {
+            notices.push(Notice::Aw { release });
         }
     }
 
@@ -235,29 +279,188 @@ pub fn notice(saved: &Saved, manifest: &Manifest) -> Vec<String> {
             .as_ref()
             .and_then(|block| block.applied.as_ref())
             .and_then(toml::Value::as_integer);
-        match applied.or(result.start) {
-            None => lines.push(reporting::update_template_unknown(result.release)),
-            Some(start) => {
-                let count = result.entries.iter().filter(|&&id| id > start).count();
-                if count > 0 {
-                    lines.push(reporting::update_template(
-                        result.release,
-                        count,
-                        &target.url,
-                    ));
-                }
-            }
+        let changes = applied
+            .or(result.start)
+            .map(|start| result.entries.iter().filter(|&&id| id > start).count());
+        if changes != Some(0) {
+            notices.push(Notice::Template {
+                release: result.release,
+                changes,
+                url: target.url.clone(),
+            });
         }
     }
-    lines
+    notices
+}
+
+/// What `aw status` and `aw doctor` say about newer releases.
+#[derive(Serialize)]
+pub struct Report {
+    #[serde(flatten)]
+    state: State,
+    notices: Vec<Notice>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum State {
+    Off {
+        switch: Switch,
+    },
+    /// Some source that applies here has never succeeded.
+    NeverChecked {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_failure: Option<LastFailure>,
+    },
+    Checked {
+        as_of: AsOf,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_failure: Option<LastFailure>,
+    },
+}
+
+/// The older of the sources' last successes.
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AsOf {
+    Checked { timestamp: u64 },
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Switch {
+    Environment,
+    Manifest,
+}
+
+/// The sources whose latest attempt failed.
+#[derive(Serialize)]
+struct LastFailure {
+    /// The most recent of those attempts.
+    timestamp: u64,
+    reasons: Vec<SourceFailure>,
+}
+
+#[derive(Serialize)]
+struct SourceFailure {
+    source: &'static str,
+    reason: Failure,
+}
+
+/// Read what there is to say from the save file, writing and asking nothing.
+pub fn report(root: &Path, manifest: &Manifest) -> Report {
+    if let Some(switch) = off_switch(manifest) {
+        return Report {
+            state: State::Off { switch },
+            notices: Vec::new(),
+        };
+    }
+    let saved = load(root);
+    Report {
+        state: state(&saved, manifest),
+        notices: notices(&saved, manifest),
+    }
+}
+
+fn state(saved: &Saved, manifest: &Manifest) -> State {
+    let mut successes = Vec::new();
+    let mut failures = Vec::new();
+    let mut note = |source, succeeded, attempted: Option<u64>, failure: Option<Failure>| {
+        successes.push(succeeded);
+        if let Some((attempted, reason)) = attempted.zip(failure) {
+            failures.push((attempted, SourceFailure { source, reason }));
+        }
+    };
+    if let Some(target) = target(manifest) {
+        match saved.template.as_ref().filter(|held| held.target == target) {
+            Some(TemplateCheck { check, .. }) => {
+                note("template", check.succeeded, check.attempted, check.failure);
+            }
+            None => note("template", None, None, None),
+        }
+    }
+    note(
+        "aw",
+        saved.aw.succeeded,
+        saved.aw.attempted,
+        saved.aw.failure,
+    );
+
+    let last_failure = failures
+        .iter()
+        .map(|(attempted, _)| *attempted)
+        .max()
+        .map(|timestamp| LastFailure {
+            timestamp,
+            reasons: failures.into_iter().map(|(_, failure)| failure).collect(),
+        });
+    // `None` orders first, so one source without a success decides.
+    match successes.into_iter().min().flatten() {
+        Some(timestamp) => State::Checked {
+            as_of: AsOf::Checked { timestamp },
+            last_failure,
+        },
+        None => State::NeverChecked { last_failure },
+    }
+}
+
+impl Report {
+    /// The notice lines, then one line for the state of the check.
+    pub fn lines(&self) -> Vec<String> {
+        let now = now();
+        let state = match &self.state {
+            State::Off { switch } => reporting::update_checks_off(match switch {
+                Switch::Environment => OFF_VARIABLE,
+                Switch::Manifest => manifest::FILENAME,
+            }),
+            State::NeverChecked { last_failure } => state_line(now, None, last_failure.as_ref()),
+            State::Checked {
+                as_of: AsOf::Checked { timestamp },
+                last_failure,
+            } => state_line(now, Some(*timestamp), last_failure.as_ref()),
+        };
+        let mut lines: Vec<String> = self.notices.iter().map(Notice::line).collect();
+        lines.push(state);
+        lines
+    }
+}
+
+fn state_line(now: u64, succeeded: Option<u64>, last_failure: Option<&LastFailure>) -> String {
+    let age = |then| now.saturating_sub(then);
+    let failed = last_failure.map(|last| {
+        let sources: Vec<_> = last
+            .reasons
+            .iter()
+            .map(|failed| (failed.source, failed.reason.phrase()))
+            .collect();
+        (age(last.timestamp), sources)
+    });
+    reporting::update_state(
+        succeeded.map(age),
+        failed.as_ref().map(|(age, sources)| (*age, &sources[..])),
+    )
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 pub fn is_off(manifest: &Manifest) -> bool {
-    std::env::var_os(OFF_VARIABLE).is_some_and(|value| !value.is_empty())
-        || manifest
+    off_switch(manifest).is_some()
+}
+
+fn off_switch(manifest: &Manifest) -> Option<Switch> {
+    if std::env::var_os(OFF_VARIABLE).is_some_and(|value| !value.is_empty()) {
+        Some(Switch::Environment)
+    } else {
+        manifest
             .updates
             .as_ref()
             .is_some_and(|updates| updates.check == Some(false))
+            .then_some(Switch::Manifest)
+    }
 }
 
 fn target(manifest: &Manifest) -> Option<Target> {
