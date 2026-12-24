@@ -22,6 +22,9 @@ const PREVIOUS_DEFAULT_URL: &str = "git@github.com:aw-tools/workspace.template.g
 /// it, as it ignores a member checked out later.
 const UNLISTED_DIRECTORY: &str = "aw-contract-probe";
 
+/// How much of a template's `CHANGELOG.md` is read.
+const CHANGELOG_LIMIT: u64 = 1024 * 1024;
+
 /// Whether two template URLs name the same source. The default template counts
 /// as one source under either address it has had.
 pub fn same_source(a: &str, b: &str) -> bool {
@@ -116,6 +119,9 @@ pub struct Prepared {
     /// what the manifest records, never the word "latest".
     pub reference: String,
     pub sha: String,
+    /// The newest `CHANGELOG.md` entry at `sha`, 0 when the file holds none;
+    /// `None` when the commit has no `CHANGELOG.md`.
+    pub applied: Option<i64>,
 }
 
 impl Prepared {
@@ -143,13 +149,55 @@ pub fn prepare(source: &Source) -> Result<Prepared> {
     };
     let sha = git::resolve_commit(temporary.path(), resolve_as.as_deref())?;
     git::checkout_detached(temporary.path(), &sha)?;
+    let applied = newest_entry(temporary.path(), &sha)?;
     scrub_seedignored(temporary.path())?;
     validate_contract(temporary.path())?;
     Ok(Prepared {
         temporary,
         reference: reference.unwrap_or_default(),
         sha,
+        applied,
     })
+}
+
+fn newest_entry(dir: &Path, sha: &str) -> Result<Option<i64>> {
+    let Some(mut bytes) = git::read_file_at(dir, sha, "CHANGELOG.md", CHANGELOG_LIMIT + 1)? else {
+        return Ok(None);
+    };
+    // A heading cut at the limit would read as a different number.
+    if bytes.len() as u64 > CHANGELOG_LIMIT {
+        let complete = bytes.iter().rposition(|&byte| byte == b'\n');
+        bytes.truncate(complete.map_or(0, |at| at + 1));
+    }
+    let entries = changelog_entries(&String::from_utf8_lossy(&bytes));
+    Ok(Some(entries.into_iter().max().unwrap_or(0)))
+}
+
+/// The entry numbers of a template changelog, read as the template's
+/// `bin/lint-changelog` reads them. A number too large for a TOML integer is
+/// left out.
+fn changelog_entries(text: &str) -> Vec<i64> {
+    // awk's `[[:space:]]` includes the vertical tab; `is_ascii_whitespace` does not.
+    let space = |character: char| character.is_ascii_whitespace() || character == '\x0b';
+    let (mut fenced, mut in_entries) = (false, false);
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+        } else if fenced {
+        } else if line.starts_with("## ") {
+            in_entries = line[2..].trim_matches(space) == "Entries";
+        } else if in_entries {
+            let number = line
+                .strip_prefix("###")
+                .filter(|rest| rest.starts_with(space))
+                .and_then(|rest| rest.split(space).find(|word| !word.is_empty()))
+                .and_then(plain_number)
+                .and_then(|number| i64::try_from(number).ok());
+            entries.extend(number);
+        }
+    }
+    entries
 }
 
 /// The highest stable release tag in a clone. The clone carries every tag, so
@@ -196,11 +244,19 @@ fn plain_number(part: &str) -> Option<u64> {
 }
 
 /// Merge a prepared template into `root` without replacing anything already
-/// present.
-pub fn materialise(root: &Path, prepared: &Prepared) -> Result<Vec<String>> {
+/// present. Returns the paths created, and whether anything already present
+/// stood where the template had something of its own.
+pub fn materialise(root: &Path, prepared: &Prepared) -> Result<(Vec<String>, bool)> {
     let mut created = Vec::new();
-    copy_directory(prepared.temporary.path(), root, Path::new(""), &mut created)?;
-    Ok(created)
+    let mut kept = false;
+    copy_directory(
+        prepared.temporary.path(),
+        root,
+        Path::new(""),
+        &mut created,
+        &mut kept,
+    )?;
+    Ok((created, kept))
 }
 
 fn split_reference(spec: &str) -> Option<(&str, &str)> {
@@ -312,6 +368,7 @@ fn copy_directory(
     destination: &Path,
     relative: &Path,
     created: &mut Vec<String>,
+    kept: &mut bool,
 ) -> Result<()> {
     let mut entries = std::fs::read_dir(source)
         .with_context(|| format!("reading {}", source.display()))?
@@ -340,17 +397,21 @@ fn copy_directory(
         if file_type.is_dir() {
             match target_type {
                 Some(existing) if existing.is_dir() => {}
-                Some(_) => continue,
+                Some(_) => {
+                    *kept = true;
+                    continue;
+                }
                 None => {
                     std::fs::create_dir(&target)
                         .with_context(|| format!("creating {}", target.display()))?;
                 }
             }
-            copy_directory(&entry.path(), destination, &child_relative, created)?;
+            copy_directory(&entry.path(), destination, &child_relative, created, kept)?;
             continue;
         }
 
         if target_type.is_some() {
+            *kept = true;
             continue;
         }
 
@@ -586,6 +647,79 @@ mod tests {
             git::run(dir, &["tag", tag]).expect("tag fixture");
         }
         seed
+    }
+
+    #[test]
+    fn changelog_entries_are_the_headings_under_entries_and_outside_fences() {
+        let text = "### 90 \u{2014} above\n\
+                    ```\n## Entries\n### 91\n```\n\
+                    ## Entries\n\
+                    ### 2 \u{2014} two\n\
+                    ~~~\n### 92\n~~~\n\
+                    #### 93\n###94\n\
+                    ###\t11\r\n\
+                    ## Other\n### 95\n\
+                    ##   Entries  \n### 1\n\
+                    ## \u{b}Entries\u{b}\n###\u{b}12\u{b}x\n";
+        assert_eq!(changelog_entries(text), [2, 11, 1, 12]);
+    }
+
+    #[test]
+    fn changelog_entries_leave_out_what_is_not_a_toml_integer() {
+        let text = "## Entries\n\
+                    ### 9223372036854775808\n\
+                    ### 99999999999999999999999999\n\
+                    ### -3\n### +4\n### 007\n### 5.1\n### 6\"\n\
+                    ### 9223372036854775807\n";
+        assert_eq!(changelog_entries(text), [i64::MAX]);
+    }
+
+    #[test]
+    fn a_changelog_is_read_up_to_the_limit_and_no_cut_heading_counts() {
+        let limit = usize::try_from(CHANGELOG_LIMIT).expect("limit fits");
+        let head = "## Entries\n### 3\n";
+        // The limit falls after the `7` of `### 77`.
+        let cut = "\n### 7";
+        let padding = "x".repeat(limit - head.len() - cut.len());
+        let seed = tagged_template(&["v0.1.0"]);
+        let dir = seed.path();
+        std::fs::write(
+            dir.join("CHANGELOG.md"),
+            // Far past the limit, so git is still writing when the pipe closes.
+            format!("{head}{padding}{cut}7\n### 88\n{}", "x".repeat(4 * limit)),
+        )
+        .expect("changelog fixture");
+        git::run(dir, &["add", "-A", "--force"]).expect("add fixture");
+        let tree = git::run(dir, &["write-tree"]).expect("write tree");
+
+        assert_eq!(newest_entry(dir, tree.trim()).expect("readable"), Some(3));
+    }
+
+    #[test]
+    fn a_changelog_of_exactly_the_limit_keeps_its_unterminated_last_line() {
+        let limit = usize::try_from(CHANGELOG_LIMIT).expect("limit fits");
+        let head = "## Entries\n### 3\n";
+        let last = "\n### 77";
+        let padding = "x".repeat(limit - head.len() - last.len());
+        let seed = tagged_template(&["v0.1.0"]);
+        let dir = seed.path();
+        std::fs::write(dir.join("CHANGELOG.md"), format!("{head}{padding}{last}"))
+            .expect("changelog fixture");
+        git::run(dir, &["add", "-A", "--force"]).expect("add fixture");
+        let tree = git::run(dir, &["write-tree"]).expect("write tree");
+
+        assert_eq!(newest_entry(dir, tree.trim()).expect("readable"), Some(77));
+    }
+
+    #[test]
+    fn a_linked_changelog_is_no_changelog() {
+        let seed = tagged_template(&["v0.1.0"]);
+        let dir = seed.path();
+        std::os::unix::fs::symlink("workspace.toml", dir.join("CHANGELOG.md")).expect("link");
+        git::run(dir, &["add", "-A", "--force"]).expect("add fixture");
+        let tree = git::run(dir, &["write-tree"]).expect("write tree");
+
+        assert_eq!(newest_entry(dir, tree.trim()).expect("readable"), None);
     }
 
     #[test]

@@ -306,12 +306,20 @@ fn init_into(
         let source_line = reporting::init_source(&source.url, &prepared.reference, &prepared.sha);
         consent::obtain(answer, &source_line, prepared.root(), dir, created)?;
     }
-    let created = template::materialise(&root, &prepared)?;
-    if created.iter().any(|path| path == manifest::FILENAME) {
+    let (created, kept) = template::materialise(&root, &prepared)?;
+    let new_manifest = created.iter().any(|path| path == manifest::FILENAME);
+    if new_manifest {
         set_workspace_name(&root, &name)?;
     }
-    let manifest =
-        manifest::record_template(&root, &source.url, &prepared.reference, &prepared.sha)?;
+    // Over a kept file, the age of what the workspace holds is unknown.
+    let applied = prepared.applied.filter(|_| new_manifest && !kept);
+    let manifest = manifest::record_template(
+        &root,
+        &source.url,
+        &prepared.reference,
+        &prepared.sha,
+        applied,
+    )?;
 
     if git::is_repo(&root) {
         println!("{}", reporting::init_existing_repo());

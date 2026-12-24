@@ -543,6 +543,44 @@ pub fn checkout_detached(dir: &Path, sha: &str) -> Result<()> {
     run(dir, &["checkout", "--quiet", "--detach", sha]).map(|_| ())
 }
 
+/// The first `limit` bytes of the regular file `path` holds at `commit`, or
+/// `None` when the commit holds no regular file there.
+pub fn read_file_at(dir: &Path, commit: &str, path: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+    let entry = run(dir, &["ls-tree", "-z", commit, "--", path])?;
+    let mut fields = entry.split_ascii_whitespace();
+    let (Some("100644" | "100755"), Some("blob"), Some(id)) =
+        (fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(None);
+    };
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "blob", id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("running `git cat-file`")?;
+    let mut bytes = Vec::new();
+    // The pipe closes with this statement, so git cannot block on the rest.
+    let read = child
+        .stdout
+        .take()
+        .expect("stdout is piped")
+        .take(limit)
+        .read_to_end(&mut bytes);
+    let status = child.wait().context("waiting for `git cat-file`")?;
+    read.with_context(|| format!("reading {path} at {commit}"))?;
+    // A file cut at the limit leaves git with a broken pipe.
+    anyhow::ensure!(
+        status.success() || bytes.len() as u64 == limit,
+        "`git cat-file` could not read {path} at {commit} in {}",
+        dir.display()
+    );
+    Ok(Some(bytes))
+}
+
 /// Return tracked files selected by an exclude file. `git ls-files` gives
 /// `.seedignore` gitignore-compatible globbing, directory patterns, comments,
 /// and negation without duplicating that matcher in `aw`.
