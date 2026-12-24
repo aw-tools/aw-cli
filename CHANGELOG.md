@@ -10,6 +10,10 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `aw init` records the newest template change a new workspace already holds, as
   `applied` in `workspace.toml` (#88)
+- `aw sync` says when a newer `aw` or newer template changes are available,
+  checking about once a day (#89)
+- Set `check = false` under `[updates]` in `workspace.toml`, or
+  `AW_NO_UPDATE_CHECK=1`, to stop `aw sync` looking for updates (#89)
 
 ## [0.7.1] - 2026-11-13
 
