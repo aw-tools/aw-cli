@@ -2380,3 +2380,228 @@ fn status_and_doctor_into_a_closed_pipe_are_not_ended_by_a_signal() {
         assert_eq!(status.signal(), None, "{verb}: {status:?}");
     }
 }
+
+// --- doctor: remote probes --------------------------------------------------
+
+/// A workspace whose member remotes are answered by an ssh stub. Each probe
+/// appends the number of probes then running to `peaks`, runs `body` with
+/// `$root` and the member's `$name` set, and then answers unless `body` exited.
+struct Probes {
+    root: tempfile::TempDir,
+}
+
+impl Probes {
+    fn new(members: &[&str], sync: &str, body: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = root.path();
+        local_template(path);
+        let mut manifest = sync.to_owned();
+        for name in members {
+            write!(
+                manifest,
+                "\n[[repo]]\npath = \"{name}\"\nurl = \"ssh://git@host.invalid/{name}\"\n"
+            )
+            .expect("write to a string");
+        }
+        std::fs::create_dir_all(path.join("ws")).expect("workspace dir");
+        write_manifest(&path.join("ws"), "w", &manifest);
+        std::fs::create_dir(path.join("running")).expect("running dir");
+        let stub = format!(
+            "#!/bin/sh\n\
+             for last; do :; done\n\
+             name=${{last##*/}}\n\
+             name=${{name%\\'}}\n\
+             root='{}'\n\
+             mkdir \"$root/running/$name\"\n\
+             ls \"$root/running\" | wc -l >>\"$root/peaks\"\n\
+             {body}\n\
+             rmdir \"$root/running/$name\"\n\
+             exec git upload-pack \"$root/template\"\n",
+            path.display()
+        );
+        let ssh = path.join("ssh");
+        std::fs::write(&ssh, stub).expect("ssh stub");
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        Self { root }
+    }
+
+    fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"));
+        command
+            .arg("doctor")
+            .arg(self.root.path().join("ws"))
+            .env("AW_NO_UPDATE_CHECK", "1")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_SSH_COMMAND", self.root.path().join("ssh"))
+            .env("GIT_SSH_VARIANT", "ssh");
+        command
+    }
+
+    /// The most probes that ran at once.
+    fn peak(&self) -> usize {
+        let peaks = std::fs::read_to_string(self.root.path().join("peaks")).expect("peaks");
+        peaks
+            .lines()
+            .map(|line| line.trim().parse().expect("a count"))
+            .max()
+            .expect("a probe ran")
+    }
+}
+
+/// The status and member of each remote line.
+fn remote_lines(output: &str) -> Vec<(&str, &str)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let status = words.next()?;
+            (words.next()? == "remote").then_some((status, words.next()?))
+        })
+        .collect()
+}
+
+#[test]
+fn doctor_reports_remotes_in_manifest_order_whatever_order_they_answer_in() {
+    let probes = Probes::new(
+        &["alpha", "beta", "gamma"],
+        "",
+        "case $name in\n\
+         alpha) n=0\n\
+           while [ ! -e \"$root/beta.done\" ] || [ ! -e \"$root/gamma.done\" ]; do\n\
+             n=$((n + 1)); [ $n -lt 100 ] || break; sleep 0.05\n\
+           done\n\
+           sleep 0.2; exit 255 ;;\n\
+         beta) touch \"$root/beta.done\" ;;\n\
+         gamma) touch \"$root/gamma.done\"; exit 255 ;;\n\
+         esac",
+    );
+    let output = probes.command().output().expect("run aw doctor");
+
+    assert_eq!(
+        remote_lines(&String::from_utf8_lossy(&output.stdout)),
+        [("FAIL", "alpha"), ("PASS", "beta"), ("FAIL", "gamma")]
+    );
+}
+
+#[test]
+fn doctor_prints_a_result_before_a_later_remote_answers() {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    let probes = Probes::new(
+        &["alpha", "beta"],
+        "",
+        "if [ $name = beta ]; then\n\
+           while [ ! -e \"$root/release\" ]; do sleep 0.05; done\n\
+         fi",
+    );
+    let mut child = probes
+        .command()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run aw doctor");
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut output = String::new();
+    while !output.contains("alpha") {
+        assert_ne!(stdout.read_line(&mut output).expect("read"), 0, "{output}");
+    }
+    std::fs::write(probes.root.path().join("release"), "").expect("release");
+    stdout.read_to_string(&mut output).expect("read");
+    child.wait().expect("wait for aw");
+
+    assert_eq!(remote_lines(&output), [("PASS", "alpha"), ("PASS", "beta")]);
+}
+
+#[test]
+fn doctor_probes_at_most_four_remotes_at_once_by_default() {
+    let members = ["a", "b", "c", "d", "e", "f"];
+    let probes = Probes::new(&members, "", "sleep 0.5");
+    let output = probes.command().output().expect("run aw doctor");
+
+    let passed = members.map(|name| ("PASS", name));
+    assert_eq!(
+        remote_lines(&String::from_utf8_lossy(&output.stdout)),
+        passed
+    );
+    assert!((2..=4).contains(&probes.peak()), "peak {}", probes.peak());
+}
+
+#[test]
+fn doctor_probes_one_remote_at_a_time_when_sync_concurrency_is_one() {
+    let probes = Probes::new(&["a", "b", "c"], "\n[sync]\nconcurrency = 1\n", "sleep 0.3");
+    probes.command().output().expect("run aw doctor");
+
+    assert_eq!(probes.peak(), 1);
+}
+
+/// Ends `aw`, then kills whatever matches `pattern` until nothing does.
+struct Interrupted {
+    aw: std::process::Child,
+    pattern: String,
+}
+
+impl Drop for Interrupted {
+    fn drop(&mut self) {
+        let _ = self.aw.kill();
+        let _ = self.aw.wait();
+        for _ in 0..100 {
+            let killed = std::process::Command::new("pkill")
+                .args(["-9", "-f", &self.pattern])
+                .status();
+            if !killed.is_ok_and(|status| status.success()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn doctor_interrupted_while_probes_are_forking_leaves_no_process() {
+    // The stubs are still forking when the signal lands, so on macOS a single
+    // kill of each group can miss a process. On Linux a single kill passes too.
+    let tag = (400_000_000 + std::process::id()).to_string();
+    let probes = Probes::new(
+        &["a", "b", "c", "d"],
+        "",
+        &format!(
+            "touch \"$root/forking.$name\"\n\
+             n=0; while [ $n -lt 100 ]; do sleep {tag} & n=$((n+1)); done\n\
+             wait"
+        ),
+    );
+    let aw = probes
+        .command()
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("run aw doctor");
+    // The stubs carry their own path on the command line, the sleeps the tag.
+    // Only the last folder's name is free of characters `pkill` interprets.
+    let folder = probes.root.path().file_name().expect("temp dir name");
+    let mut run = Interrupted {
+        aw,
+        pattern: format!("{}/ssh|sleep {tag}", folder.to_string_lossy()),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for name in ["a", "b", "c", "d"] {
+        while !probes.root.path().join(format!("forking.{name}")).exists() {
+            let ended = run.aw.try_wait().expect("try_wait");
+            assert_eq!(ended, None, "aw ended before the stubs were forking");
+            assert!(std::time::Instant::now() < deadline, "no stub for {name}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    std::process::Command::new("kill")
+        .args(["-INT", &run.aw.id().to_string()])
+        .status()
+        .expect("kill");
+    assert_eq!(run.aw.wait().expect("wait").code(), Some(130));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let found = std::process::Command::new("pgrep")
+        .args(["-f", &format!("sleep {tag}")])
+        .output()
+        .expect("pgrep");
+    assert_eq!(String::from_utf8_lossy(&found.stdout), "");
+}

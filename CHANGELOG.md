@@ -6,6 +6,11 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `aw doctor` checks member remotes in parallel, and Ctrl-C no longer leaves
+  `git` processes running (#94)
+
 ## [0.8.0] - 2026-12-24
 
 ### Added

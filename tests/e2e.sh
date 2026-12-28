@@ -857,6 +857,21 @@ assert "doctor reports no failures" "$(grep -c '^FAIL' "$WORK/doctor.log")" 0
 assert "doctor passes the workspace hook check" \
 	"$(grep -c '^PASS  pre-commit hook.*core\.hooksPath = \.githooks' "$WORK/doctor.log")" 1
 
+cp "$WORK/demo.workspace/workspace.toml" "$WORK/workspace.toml.healthy"
+sed 's|/origins/beta\.git"|/origins/absent.git"|' "$WORK/workspace.toml.healthy" \
+	>"$WORK/demo.workspace/workspace.toml"
+if "$AW" doctor "$WORK/demo.workspace" >"$WORK/doctor-remote.log" 2>&1; then
+	fail "doctor fails on a remote that does not answer"
+else
+	pass "doctor fails on a remote that does not answer"
+fi
+assert "doctor fails that remote alone" \
+	"$(awk '/^FAIL/ { print $2, $3 }' "$WORK/doctor-remote.log")" "remote beta"
+assert "doctor still reports every remote, in manifest order" \
+	"$(awk '/^(PASS|FAIL)  remote / { print $3 }' "$WORK/doctor-remote.log")" \
+	"$(sed -n 's/^path = "\(.*\)"$/\1/p' "$WORK/workspace.toml.healthy")"
+cp "$WORK/workspace.toml.healthy" "$WORK/demo.workspace/workspace.toml"
+
 # Newer releases are no finding: doctor exits 0 in every state of the check.
 # `doctor` only reads the save file, so no remote is asked here.
 doctor_releases() { # label, AW_NO_UPDATE_CHECK, expected update line
