@@ -715,6 +715,8 @@ mod tests {
                     "user.name=t",
                     "-c",
                     "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
                     "commit",
                     "--quiet",
                     "-m",
@@ -722,7 +724,7 @@ mod tests {
                 ],
             )
             .expect("commit fixture");
-            git::run(dir, &["tag", tag]).expect("tag fixture");
+            git::run(dir, &["-c", "tag.gpgsign=false", "tag", tag]).expect("tag fixture");
         }
         seed
     }

@@ -1463,7 +1463,7 @@ mod tests {
             ],
         )
         .unwrap();
-        run(dir.path(), &["tag", "trunk"]).unwrap();
+        run(dir.path(), &["-c", "tag.gpgsign=false", "tag", "trunk"]).unwrap();
         assert_eq!(
             current_branch(dir.path()).unwrap().as_deref(),
             Some("trunk")
