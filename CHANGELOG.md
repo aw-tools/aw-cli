@@ -15,6 +15,10 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Unpacking a release archive no longer makes the folder you unpack into private
   to its owner (#93)
+- A template given to `aw init` as a relative path no longer becomes unreachable
+  to `aw sync` (#95)
+- `aw init` also refuses credentials in a template address with an `http::` or
+  `https::` prefix, or with extra slashes before the host (#95)
 
 ## [0.8.0] - 2026-12-24
 

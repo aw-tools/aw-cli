@@ -7,7 +7,7 @@
 //! loudly rather than being skipped.
 
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::git;
@@ -87,6 +87,18 @@ impl Source {
         })
     }
 
+    /// Make a relative local path absolute, unless the workspace already
+    /// records the address as it was typed.
+    pub fn anchor(&mut self, recorded: Option<&crate::manifest::Template>) -> Result<()> {
+        if recorded.is_none_or(|recorded| recorded.url != self.url)
+            && is_local(&self.url)
+            && Path::new(&self.url).is_relative()
+        {
+            self.url = absolute(&self.url)?;
+        }
+        Ok(())
+    }
+
     /// A workspace that already records this template seeds from the ref it
     /// recorded, so a repeat `aw init` stays a no-op after a newer release.
     pub fn pinned_by(&mut self, recorded: Option<&crate::manifest::Template>) {
@@ -98,13 +110,57 @@ impl Source {
     }
 }
 
-pub fn reject_http_credentials(spec: &str) -> Result<()> {
-    let Some((scheme, after_scheme)) = spec.split_once("://") else {
-        return Ok(());
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Ok(());
+/// Whether `url` names something on disk, or git would read it as a path: no
+/// colon before its first slash. Git also finds `tpl.git` when given `tpl`.
+fn is_local(url: &str) -> bool {
+    !url.is_empty()
+        && (Path::new(url).exists()
+            || url
+                .find(':')
+                .is_none_or(|colon| url.find('/').is_some_and(|slash| slash < colon)))
+}
+
+fn absolute(path: &str) -> Result<String> {
+    let mut absolute =
+        std::path::absolute(path).with_context(|| format!("resolving template path {path}"))?;
+    let parts: Vec<Component> = absolute.components().collect();
+    if let Some(last) = parts.iter().rposition(|part| *part == Component::ParentDir) {
+        // Dropping `..` textually names the wrong folder after a symbolic link.
+        if let Ok(mut resolved) = std::fs::canonicalize(parts[..=last].iter().collect::<PathBuf>())
+        {
+            resolved.extend(&parts[last + 1..]);
+            absolute = resolved;
+        }
     }
+    absolute
+        .into_os_string()
+        .into_string()
+        .map_err(|path| anyhow::anyhow!("template path {} is not UTF-8", path.to_string_lossy()))
+}
+
+pub fn reject_http_credentials(spec: &str) -> Result<()> {
+    let mut address = spec;
+    while let Some((helper, rest)) = address.split_once("::") {
+        if !is_http(helper) {
+            break;
+        }
+        address = rest;
+    }
+    let after_scheme = if address.len() < spec.len() {
+        // Git's HTTP helper takes an address with no scheme as an HTTP one.
+        address
+            .split_once(':')
+            .filter(|(scheme, rest)| {
+                rest.starts_with('/') && !scheme.contains(['/', '@', '?', '#'])
+            })
+            .map_or(address, |(_, rest)| rest)
+    } else {
+        match address.split_once("://") {
+            Some((scheme, rest)) if is_http(scheme) => rest,
+            _ => return Ok(()),
+        }
+    }
+    .trim_start_matches('/');
     anyhow::ensure!(
         !after_scheme.contains(['?', '#']),
         "HTTP(S) template URLs must not contain credentials, query strings, or fragments; \
@@ -120,6 +176,10 @@ pub fn reject_http_credentials(spec: &str) -> Result<()> {
          use a Git credential helper instead"
     );
     Ok(())
+}
+
+fn is_http(name: &str) -> bool {
+    name.eq_ignore_ascii_case("http") || name.eq_ignore_ascii_case("https")
 }
 
 pub struct Prepared {
@@ -796,6 +856,64 @@ mod tests {
                 reference: Reference::Named("v1".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn rejects_http_credentials_behind_a_helper_prefix() {
+        for source in [
+            "http::http://user:pw@127.0.0.1:9/x",
+            "https::https://user:pw@127.0.0.1:9/x",
+            "HTTP::HTTP://user:pw@127.0.0.1:9/x",
+            "http::user:pw@127.0.0.1:9/x",
+            "http::http::http://user:pw@127.0.0.1:9/x",
+            "http::user:pw@127.0.0.1:9/x://y",
+            "https::http://host/x?token=secret",
+            "http::http:/user:pw@127.0.0.1:9/x",
+            "http::http:///user:pw@127.0.0.1:9/x",
+            "http::/user:pw@127.0.0.1:9/x",
+            "http:///user:pw@127.0.0.1:9/x",
+            "http::user@127.0.0.1:/x",
+        ] {
+            assert!(Source::parse(Some(source)).is_err(), "{source}");
+        }
+        for source in [
+            "http::http://host/x",
+            "http::host/x",
+            "hg::http://u:p@host/x",
+            "https://host/x@v1",
+            "http::http://host/a@b/c",
+        ] {
+            assert!(Source::parse(Some(source)).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn remote_and_absolute_addresses_are_left_as_typed() {
+        for (spec, url) in [
+            ("ssh://git@host/x", "ssh://git@host/x"),
+            ("git@host:x", "git@host:x"),
+            ("file:///path", "file:///path"),
+            ("https://host/x@v1", "https://host/x"),
+            ("/nowhere/../tpl", "/nowhere/../tpl"),
+            ("/nowhere/./x//tpl", "/nowhere/./x//tpl"),
+        ] {
+            let mut source = Source::parse(Some(spec)).expect("parses");
+            source.anchor(None).expect("anchors");
+            assert_eq!(source.url, url);
+        }
+    }
+
+    #[test]
+    fn parent_of_a_symbolic_link_is_that_of_its_target() {
+        let temporary = TemporaryDirectory::new().expect("temporary directory");
+        let root = std::fs::canonicalize(temporary.path()).expect("canonical");
+        std::fs::create_dir_all(root.join("other/dir")).expect("target dir");
+        std::os::unix::fs::symlink(root.join("other/dir"), root.join("link")).expect("link");
+        let typed = root.join("link/../tpl");
+
+        let resolved = absolute(typed.to_str().expect("UTF-8")).expect("resolves");
+
+        assert_eq!(Path::new(&resolved), root.join("other/tpl"));
     }
 
     #[test]

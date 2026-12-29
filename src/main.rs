@@ -52,9 +52,7 @@ enum Verb {
         #[arg(long)]
         name: Option<String>,
         /// Template URL or local path, optionally followed by `@ref`. A remote
-        /// URL without a ref seeds from its latest stable vX.Y.Z tag. Give a
-        /// local path as an absolute one: `aw sync` looks a relative one up
-        /// from the workspace folder.
+        /// URL without a ref seeds from its latest stable vX.Y.Z tag.
         #[arg(long)]
         template: Option<String>,
         /// Use a template other than the default without asking first. Without
@@ -301,6 +299,7 @@ fn init_into(
 
     let mut source = template::Source::parse(template)?;
     let recorded = manifest::recorded_template(&root)?;
+    source.anchor(recorded.as_ref())?;
     source.pinned_by(recorded.as_ref());
     let prepared = template::prepare(&source)?;
     manifest::validate_template(&root, &source.url, &prepared.reference, &prepared.sha)?;
