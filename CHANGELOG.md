@@ -11,6 +11,11 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `aw doctor` checks member remotes in parallel, and Ctrl-C no longer leaves
   `git` processes running (#94)
 
+### Fixed
+
+- Unpacking a release archive no longer makes the folder you unpack into private
+  to its owner (#93)
+
 ## [0.8.0] - 2026-12-24
 
 ### Added

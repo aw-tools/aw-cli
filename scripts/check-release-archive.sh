@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# check-release-archive — refuse a release archive whose binary cannot ship
+# check-release-archive — refuse a release archive that cannot ship
 #
 # Invoked by the build job in .github/workflows/release.yml on the finished
-# archive. Fails when `aw` in the archive is missing, empty or not executable.
-# Given a version, also runs the unpacked binary and requires `--version` to
-# report it, so pass one only where the host can execute that binary.
+# archive. Fails when the archive holds an entry for its own top folder (`.` or
+# `./`), or when `aw` in it is missing, empty or not executable. Given a
+# version, also runs the unpacked binary and requires `--version` to report it,
+# so pass one only where the host can execute that binary.
 #
 # Usage: check-release-archive.sh ARCHIVE [VERSION]
 
@@ -25,6 +26,11 @@ fail() {
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+
+listing="$(tar -tzf "$archive")" || fail "cannot unpack the archive."
+if grep -qxE '\./?' <<<"$listing"; then
+  fail "the archive has an entry for its own top folder."
+fi
 
 tar -xzf "$archive" -C "$work" || fail "cannot unpack the archive."
 
