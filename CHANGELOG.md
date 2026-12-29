@@ -19,6 +19,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to `aw sync` (#95)
 - `aw init` also refuses credentials in a template address with an `http::` or
   `https::` prefix, or with extra slashes before the host (#95)
+- `aw status` reports skill links that `aw bootstrap` would change, and
+  `--exit-code` fails on them (#97)
 
 ## [0.8.0] - 2026-12-24
 

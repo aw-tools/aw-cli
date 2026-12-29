@@ -8,6 +8,7 @@
 use crate::manifest::Manifest;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::DirEntry;
 use std::path::{Component, Path, PathBuf};
 
 /// Harness discovery paths, relative to the workspace root.
@@ -222,6 +223,11 @@ pub fn resolve(root: &Path, manifest: &Manifest) -> Result<Resolution> {
     })
 }
 
+pub enum LinkAction {
+    Create(PathBuf),
+    Replace(PathBuf),
+}
+
 /// Create the symlinks for every harness whose discovery directory exists or
 /// can be created inside the workspace. Returns a per-harness change count.
 ///
@@ -236,17 +242,15 @@ pub fn link(root: &Path, resolution: &Resolution) -> Result<Vec<(&'static str, u
         let mut changed = 0;
         for skill in &resolution.linked {
             let link = dir.join(&skill.name);
-            let want = relative_from(&dir, &skill.target)?;
-            if std::fs::read_link(&link).is_ok_and(|existing| existing == want) {
-                continue;
-            }
-            if link.is_symlink() {
-                std::fs::remove_file(&link)
-                    .with_context(|| format!("replacing stale link {}", link.display()))?;
-            } else if link.exists() {
-                // A real directory here is the user's own skill. Leave it.
-                continue;
-            }
+            let want = match link_action(&dir, skill)? {
+                None => continue,
+                Some(LinkAction::Create(want)) => want,
+                Some(LinkAction::Replace(want)) => {
+                    std::fs::remove_file(&link)
+                        .with_context(|| format!("replacing stale link {}", link.display()))?;
+                    want
+                }
+            };
             std::os::unix::fs::symlink(&want, &link)
                 .with_context(|| format!("linking {}", link.display()))?;
             changed += 1;
@@ -258,6 +262,24 @@ pub fn link(root: &Path, resolution: &Resolution) -> Result<Vec<(&'static str, u
     Ok(report)
 }
 
+/// What [`link`] does for one skill in one discovery directory, without
+/// writing. `None` leaves the entry as it is.
+pub fn link_action(dir: &Path, skill: &Skill) -> Result<Option<LinkAction>> {
+    let link = dir.join(&skill.name);
+    let want = relative_from(dir, &skill.target)?;
+    if std::fs::read_link(&link).is_ok_and(|existing| existing == want) {
+        return Ok(None);
+    }
+    if link.is_symlink() {
+        Ok(Some(LinkAction::Replace(want)))
+    } else if link.exists() {
+        // A real directory here is the user's own skill. Leave it.
+        Ok(None)
+    } else {
+        Ok(Some(LinkAction::Create(want)))
+    }
+}
+
 /// Remove symlinks in a discovery directory that no longer name a resolved
 /// skill. Only symlinks are removed — never real files or directories — and only
 /// those pointing at a skill source inside the workspace. `aw` links skills
@@ -266,25 +288,28 @@ pub fn link(root: &Path, resolution: &Resolution) -> Result<Vec<(&'static str, u
 fn prune(root: &Path, dir: &Path, resolution: &Resolution) -> Result<usize> {
     let mut removed = 0;
     for entry in read_dir(dir)? {
+        if !prunes(root, dir, &entry, resolution) {
+            continue;
+        }
         let path = entry.path();
-        if !path.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if resolution.linked.iter().any(|s| s.name == name) {
-            continue;
-        }
-        let Ok(target) = std::fs::read_link(&path) else {
-            continue;
-        };
-        if !normalise(&dir.join(target)).starts_with(root) {
-            continue;
-        }
         std::fs::remove_file(&path)
             .with_context(|| format!("removing stale link {}", path.display()))?;
         removed += 1;
     }
     Ok(removed)
+}
+
+/// Whether [`link`] removes this entry of a discovery directory.
+pub fn prunes(root: &Path, dir: &Path, entry: &DirEntry, resolution: &Resolution) -> bool {
+    let path = entry.path();
+    if !path.is_symlink() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if resolution.linked.iter().any(|s| s.name == name) {
+        return false;
+    }
+    std::fs::read_link(&path).is_ok_and(|target| normalise(&dir.join(target)).starts_with(root))
 }
 
 /// Symlinks in harness discovery directories whose target no longer resolves.
@@ -368,7 +393,7 @@ fn scan_dir(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// Directory entries, treating a missing directory as empty rather than an
 /// error — an unprovisioned workspace is a normal state, not a failure.
-fn read_dir(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
+pub fn read_dir(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -482,6 +507,23 @@ mod tests {
         assert_eq!(
             resolution.shadowed[0].0.target,
             root.join("member/second/deploy")
+        );
+    }
+
+    #[test]
+    fn linking_twice_keeps_the_workspace_skill_over_one_differing_only_in_case() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = &std::fs::canonicalize(temp.path()).expect("canonical temp dir");
+        seed_skill(root, ".skills/alpha");
+        seed_skill(root, "member/.claude/skills/Alpha");
+        let resolution = resolve(root, &manifest("skills = true\n")).expect("resolve");
+
+        link(root, &resolution).expect("link");
+        link(root, &resolution).expect("link");
+
+        assert_eq!(
+            std::fs::read_link(root.join(HARNESSES[0].dir).join("alpha")).expect("read link"),
+            Path::new("../../.skills/alpha")
         );
     }
 
