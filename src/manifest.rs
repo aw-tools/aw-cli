@@ -77,17 +77,18 @@ pub struct Template {
     pub sha: String,
 }
 
-/// Workspace-wide defaults for `aw sync`.
+/// Workspace-wide defaults for reaching remotes.
 ///
 /// A workspace whose remotes are slow, rate-limited, or reached over a single
-/// shared tunnel wants its own fetch concurrency rather than the built-in
-/// default, and wants it to travel with the manifest instead of living in every
+/// shared tunnel wants its own concurrency rather than the built-in default,
+/// and wants it to travel with the manifest instead of living in every
 /// operator's shell history.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sync {
-    /// How many repositories to fetch at once. `0` and `1` both mean
-    /// sequential. Overridden by `--concurrency` on the command line.
+    /// How many repositories `aw sync` and `aw fast-forward` fetch, and `aw
+    /// doctor` probes, at once. `0` and `1` both mean sequential. `--concurrency`
+    /// on the command line overrides it for a fetch.
     pub concurrency: Option<usize>,
 }
 

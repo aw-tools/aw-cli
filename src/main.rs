@@ -28,6 +28,7 @@ use manifest::Manifest;
 use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError, mpsc};
 
 const HOOKS_DIR: &str = ".githooks";
 const HOOKS_CONFIG_KEY: &str = "core.hooksPath";
@@ -649,34 +650,66 @@ fn doctor_remotes(
     manifest: &Manifest,
     check: &mut impl FnMut(bool, reporting::DoctorCheck),
 ) {
-    for repo in &manifest.repos {
-        match git::probe_remote(&repo.url, repo.branch.as_deref()) {
-            git::RemoteProbe::Reachable => {
-                check(true, reporting::doctor_remote_reachable(&repo.path));
-            }
-            git::RemoteProbe::Denied(why) => {
-                check(false, reporting::doctor_remote_denied(&repo.path, &why));
-            }
-            git::RemoteProbe::Unreachable(why) => {
-                check(
-                    false,
-                    reporting::doctor_remote_unreachable(&repo.path, &why),
-                );
-            }
-            git::RemoteProbe::MissingBranch(branch) => {
-                check(
-                    false,
-                    reporting::doctor_remote_missing_branch(&repo.path, &branch),
-                );
-            }
+    let concurrency = fetch::resolve_concurrency(
+        None,
+        manifest.sync.as_ref().and_then(|sync| sync.concurrency),
+    );
+    let (queue, results): (Vec<_>, Vec<_>) = manifest
+        .repos
+        .iter()
+        .map(|repo| {
+            let (sender, result) = mpsc::channel();
+            ((repo, sender), result)
+        })
+        .unzip();
+    let queue = Mutex::new(queue.into_iter());
+
+    std::thread::scope(|scope| {
+        for _ in 0..concurrency.min(manifest.repos.len()) {
+            scope.spawn(|| {
+                loop {
+                    // Bound on its own line so the lock is not held across the probe.
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some((repo, sender)) = next else { break };
+                    let probe = git::probe_remote(&repo.url, repo.branch.as_deref());
+                    if sender.send(probe).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        // A member's delivery model is authoritative in its own instruction
-        // files, read live (decision 45). Surface whether one is declared as a
-        // plain informational line, outside the `check` closure: an absent model
-        // is the conservative default, never a fault, so it must not touch `ok`.
-        let declared = delivery::declared_in(&root.join(&repo.path));
-        println!("{}", reporting::doctor_delivery_model(&repo.path, declared));
-    }
+
+        for (repo, result) in manifest.repos.iter().zip(results) {
+            let Ok(probe) = result.recv() else { break };
+            match probe {
+                git::RemoteProbe::Reachable => {
+                    check(true, reporting::doctor_remote_reachable(&repo.path));
+                }
+                git::RemoteProbe::Denied(why) => {
+                    check(false, reporting::doctor_remote_denied(&repo.path, &why));
+                }
+                git::RemoteProbe::Unreachable(why) => {
+                    check(
+                        false,
+                        reporting::doctor_remote_unreachable(&repo.path, &why),
+                    );
+                }
+                git::RemoteProbe::MissingBranch(branch) => {
+                    check(
+                        false,
+                        reporting::doctor_remote_missing_branch(&repo.path, &branch),
+                    );
+                }
+            }
+            // A member's delivery model is authoritative in its own instruction
+            // files, read live (decision 45). Surface whether one is declared as
+            // a plain informational line, outside the `check` closure: an absent
+            // model is the conservative default, never a fault, so it must not
+            // touch `ok`.
+            let declared = delivery::declared_in(&root.join(&repo.path));
+            println!("{}", reporting::doctor_delivery_model(&repo.path, declared));
+        }
+    });
 }
 
 /// A warning only: it prints and never fails `doctor`.

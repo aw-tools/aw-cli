@@ -36,6 +36,9 @@ const SET_HEAD_TIMEOUT: Duration = PROBE_TIMEOUT;
 /// exists for a hook that hangs, and so an interrupt reaches the child.
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long an interrupt keeps killing a child group that still has members.
+const INTERRUPT_KILL_LIMIT: Duration = Duration::from_millis(500);
+
 /// State files git leaves while an operation is part-way through, with the
 /// operation's name. `rebase-apply` also marks a `git am`.
 const IN_PROGRESS_MARKERS: [(&str, &str); 5] = [
@@ -358,14 +361,17 @@ pub fn ask_remote(
 /// master, a credential-cache daemon) leaves the group by design and is out of
 /// reach; `GIT_ASKPASS`/`GIT_TERMINAL_PROMPT` already defang the credential
 /// case.
-fn kill_process_group(leader_pid: u32) {
+///
+/// Returns whether the signal was delivered. It is not once the group is empty,
+/// nor, on macOS, once only zombies are left in it.
+fn kill_process_group(leader_pid: u32) -> bool {
     let Ok(raw) = i32::try_from(leader_pid) else {
-        return;
+        return false;
     };
     let Some(pgid) = rustix::process::Pid::from_raw(raw) else {
-        return;
+        return false;
     };
-    let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL).is_ok()
 }
 
 /// PIDs (== process-group ids) of the bounded git children currently running.
@@ -389,10 +395,10 @@ fn active_groups() -> MutexGuard<'static, Vec<i32>> {
 struct ActiveGroup(i32);
 
 impl ActiveGroup {
-    fn set(leader_pid: u32) -> Self {
+    fn record(groups: &mut Vec<i32>, leader_pid: u32) -> Self {
         let pgid = i32::try_from(leader_pid).unwrap_or(0);
         if pgid > 0 {
-            active_groups().push(pgid);
+            groups.push(pgid);
         }
         Self(pgid)
     }
@@ -408,6 +414,15 @@ impl Drop for ActiveGroup {
             groups.swap_remove(index);
         }
     }
+}
+
+/// Spawn under the registry lock. Outside it, an interrupt can miss the new
+/// child, and on macOS a sibling spawn can inherit its stderr pipe.
+fn spawn_recorded(command: &mut Command) -> io::Result<(Child, ActiveGroup)> {
+    let mut groups = active_groups();
+    let child = command.spawn()?;
+    let active = ActiveGroup::record(&mut groups, child.id());
+    Ok((child, active))
 }
 
 /// The child group an interrupt should forward to given a recorded pgid, or
@@ -426,9 +441,9 @@ fn interrupt_target_from(pgid: i32) -> Option<u32> {
 /// `process_group(0)` moves each bounded git child into its own group, out of
 /// the terminal's foreground group, so a Ctrl-C would otherwise reach only `aw`
 /// and orphan the children and their helpers. This installs a listener thread
-/// that, on SIGINT or SIGTERM, kills every recorded child group the same way a
-/// timeout does, then exits with the conventional signal status. The reaction
-/// runs off the handler, so the group kills need no async-signal-safety dance.
+/// that, on SIGINT or SIGTERM, kills every recorded child group, then exits with
+/// the conventional signal status. The reaction runs off the handler, so the
+/// group kills need no async-signal-safety dance.
 pub fn install_interrupt_forwarder() {
     use signal_hook::consts::{SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
@@ -441,12 +456,22 @@ pub fn install_interrupt_forwarder() {
         // exit with the conventional status. `aw` does no interruptible work
         // that should survive a second Ctrl-C.
         if let Some(signal) = signals.forever().next() {
-            // Copy out and release the lock before killing: a fetch thread
-            // reaping its child takes the same lock in `Drop`, and holding it
-            // across the kills would stall that for no gain.
-            let recorded = active_groups().clone();
-            for leader in recorded.into_iter().filter_map(interrupt_target_from) {
-                kill_process_group(leader);
+            // Held until the exit: releasing it earlier lets a child start
+            // after the kills.
+            let recorded = active_groups();
+            let mut alive: Vec<u32> = recorded
+                .iter()
+                .copied()
+                .filter_map(interrupt_target_from)
+                .collect();
+            // One kill can miss a process that is being forked as it runs.
+            let deadline = Instant::now() + INTERRUPT_KILL_LIMIT;
+            loop {
+                alive.retain(|&leader| kill_process_group(leader));
+                if alive.is_empty() || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
             std::process::exit(128 + signal);
         }
@@ -460,11 +485,8 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> io::Result<Option<Bo
     let (mut stderr, stderr_writer) = UnixStream::pair()?;
     stderr.set_nonblocking(true)?;
     let stderr_writer: OwnedFd = stderr_writer.into();
-    let mut child = command
-        .stderr(Stdio::from(stderr_writer))
-        .process_group(0)
-        .spawn()?;
-    let active = ActiveGroup::set(child.id());
+    command.stderr(Stdio::from(stderr_writer)).process_group(0);
+    let (mut child, active) = spawn_recorded(command)?;
     let mut bytes = Vec::new();
     let mut truncated = false;
     let status = wait_for_child(
@@ -953,7 +975,8 @@ fn command_outcome(
 /// everything else so `aw doctor` can suggest the right remedy.
 pub fn probe_remote(url: &str, branch: Option<&str>) -> RemoteProbe {
     let reference = branch.map_or_else(|| "HEAD".to_owned(), |name| format!("refs/heads/{name}"));
-    let child = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .args(["ls-remote", "--exit-code", "--"])
         .arg(url)
         .arg(reference)
@@ -962,13 +985,11 @@ pub fn probe_remote(url: &str, branch: Option<&str>) -> RemoteProbe {
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "true")
-        .process_group(0)
-        .spawn();
+        .process_group(0);
 
-    let Ok(mut child) = child else {
+    let Ok((mut child, active)) = spawn_recorded(&mut command) else {
         return RemoteProbe::Unreachable("could not run git".to_owned());
     };
-    let active = ActiveGroup::set(child.id());
 
     // Poll for exit; kill the child if it outlives the deadline. `ls-remote`
     // writes only a line or two to stderr, well under the pipe buffer, so
@@ -1471,13 +1492,16 @@ mod tests {
         const INNER: i32 = i32::MAX - 2;
         let holds = |pgid: i32| active_groups().contains(&pgid);
 
-        let outer = ActiveGroup::set(OUTER.try_into().unwrap());
-        let inner = ActiveGroup::set(INNER.try_into().unwrap());
+        let record = |pgid: u32| ActiveGroup::record(&mut active_groups(), pgid);
+
+        let outer = record(OUTER.try_into().unwrap());
+        let inner = record(INNER.try_into().unwrap());
         assert!(holds(OUTER) && holds(INNER));
 
         // A pgid that does not survive the conversion is never registered, so
         // its guard has nothing to retire and evicts no live sibling.
-        drop(ActiveGroup::set(0));
+        let unset = record(0);
+        drop(unset);
         assert!(holds(OUTER) && holds(INNER));
 
         drop(outer);
