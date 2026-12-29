@@ -848,6 +848,178 @@ fn status_json_reports_agent_memory_left_on() {
         .code(1);
 }
 
+// --- status: skill links ----------------------------------------------------
+
+fn seed_skill(root: &Path, relative: &str) {
+    let dir = root.join(relative);
+    std::fs::create_dir_all(&dir).expect("skill dir");
+    std::fs::write(dir.join("SKILL.md"), "---\nname: x\n---\n").expect("SKILL.md");
+}
+
+/// A workspace with no findings, whose two workspace-local skills are linked
+/// by `bootstrap`.
+fn linked_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("temp dir");
+    let hooks_dir = hook_fixture(root.path());
+    write_executable_hook(&hooks_dir);
+    set_hooks_path(root.path(), ".githooks");
+    seed_skill(root.path(), ".skills/deploy");
+    seed_skill(root.path(), ".skills/release");
+    bootstrap_changes(root.path());
+    status_exit_code(root.path()).success();
+    root
+}
+
+/// Run `bootstrap` and return how many skill links it says it changed.
+fn bootstrap_changes(root: &Path) -> usize {
+    let output = aw().arg("bootstrap").arg(root).output().expect("bootstrap");
+    assert!(output.status.success(), "bootstrap succeeds");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("skills "))
+        .filter_map(|line| line.strip_suffix(" link(s) changed"))
+        .filter_map(|line| line.split_whitespace().next_back())
+        .map(|count| count.parse::<usize>().expect("count"))
+        .sum()
+}
+
+fn status_exit_code(root: &Path) -> assert_cmd::assert::Assert {
+    aw().args(["status", "--exit-code"]).arg(root).assert()
+}
+
+/// The `skill_links` section of `status --json`.
+fn skill_links(root: &Path) -> serde_json::Value {
+    let output = aw()
+        .args(["status", "--json"])
+        .arg(root)
+        .output()
+        .expect("status");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    report["sections"]
+        .as_array()
+        .expect("sections")
+        .iter()
+        .find(|section| section["name"] == "skill_links")
+        .expect("skill links")
+        .clone()
+}
+
+/// `status` fails and names exactly `lines`, and `bootstrap` then changes as
+/// many links and leaves nothing to report.
+fn assert_reported_then_converged(root: &Path, lines: &[&str]) {
+    let output = status_exit_code(root).code(1).get_output().stdout.clone();
+    let output = String::from_utf8_lossy(&output);
+    let named: Vec<String> = output
+        .lines()
+        .filter(|line| line.contains("run `aw bootstrap`") || line.contains("dangling link"))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(named, lines);
+    assert_eq!(bootstrap_changes(root), lines.len());
+    status_exit_code(root).success();
+}
+
+#[test]
+fn status_reports_a_missing_skill_link_until_bootstrap() {
+    let root = linked_fixture();
+    let link = root.path().join(".claude/skills/deploy");
+    std::fs::remove_file(&link).expect("remove link");
+
+    assert_eq!(
+        skill_links(root.path())["data"]["pending"],
+        serde_json::json!([{
+            "skill": "deploy",
+            "path": ".claude/skills/deploy",
+            "change": "create"
+        }])
+    );
+    assert!(!link.is_symlink(), "status writes nothing");
+    assert_reported_then_converged(
+        root.path(),
+        &["deploy missing link at .claude/skills/deploy; run `aw bootstrap`"],
+    );
+}
+
+#[test]
+fn status_reports_outdated_and_leftover_skill_links() {
+    use std::os::unix::fs::symlink;
+    let root = linked_fixture();
+    let outdated = root.path().join(".claude/skills/deploy");
+    std::fs::remove_file(&outdated).expect("remove link");
+    symlink("../../.skills/release", &outdated).expect("link");
+    symlink(
+        "../../.skills/release",
+        root.path().join(".agents/skills/retired"),
+    )
+    .expect("link");
+
+    assert_reported_then_converged(
+        root.path(),
+        &[
+            "deploy outdated link at .claude/skills/deploy; run `aw bootstrap`",
+            "retired leftover link at .agents/skills/retired; run `aw bootstrap`",
+        ],
+    );
+}
+
+#[test]
+fn status_names_a_dangling_skill_link_once() {
+    let root = linked_fixture();
+    std::fs::remove_dir_all(root.path().join(".skills/deploy")).expect("remove skill");
+
+    assert_reported_then_converged(
+        root.path(),
+        &[
+            "deploy dangling link at .agents/skills/deploy",
+            "deploy dangling link at .claude/skills/deploy",
+        ],
+    );
+}
+
+#[test]
+fn status_leaves_the_users_own_entries_and_shadowed_skills_alone() {
+    let root = linked_fixture();
+    let folder = root.path().join(".claude/skills/deploy");
+    std::fs::remove_file(&folder).expect("remove link");
+    std::fs::create_dir(&folder).expect("own folder");
+    let outside = tempfile::tempdir().expect("temp dir");
+    std::os::unix::fs::symlink(outside.path(), root.path().join(".claude/skills/mine"))
+        .expect("link");
+    seed_skill(root.path(), "member/.claude/skills/release");
+    write_manifest(
+        root.path(),
+        "fixture",
+        "\n[[repo]]\npath = \"member\"\nurl = \"u\"\nskills = true\n",
+    );
+    let member = root.path().join("member");
+    git_init(&member);
+    git_in(&member, &["remote", "add", "origin", "u"]);
+
+    aw().arg("status")
+        .arg(root.path())
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("shadowed: member repo by workspace")
+                .and(predicate::str::contains("link at").not()),
+        );
+    assert_eq!(skill_links(root.path())["finding"], false);
+}
+
+#[test]
+fn status_help_names_what_fails_the_exit_code() {
+    let output = aw().args(["status", "--help"]).output().expect("help");
+    let help = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains(
+        "Exit non-zero on a missing member, configuration drift, a dead pre-commit hook, \
+         agent memory left on, or a skill link that is dangling or that `aw bootstrap` \
+         would change"
+    ));
+}
+
 // --- lint -------------------------------------------------------------------
 
 const LINT_REGISTRY: &str = "\

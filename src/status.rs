@@ -680,6 +680,30 @@ struct DanglingSkillLink {
     path: String,
 }
 
+struct PendingSkillLink {
+    name: String,
+    path: String,
+    change: PendingChange,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingChange {
+    Create,
+    Replace,
+    Remove,
+}
+
+impl PendingChange {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Create => "missing",
+            Self::Replace => "outdated",
+            Self::Remove => "leftover",
+        }
+    }
+}
+
 struct UserOwnedSkill {
     name: String,
     harness: &'static str,
@@ -690,12 +714,14 @@ struct SkillLinkSection {
     resolved: Vec<ResolvedSkill>,
     shadowed: Vec<ShadowedSkill>,
     dangling: Vec<DanglingSkillLink>,
+    pending: Vec<PendingSkillLink>,
     user_owned: Vec<UserOwnedSkill>,
 }
 
 impl SkillLinkSection {
     fn inspect(root: &Path, manifest: &Manifest) -> Result<Self> {
         let resolution = skills::resolve(root, manifest)?;
+        let mut pending = pending_links(root, &resolution)?;
         let resolved = resolution
             .linked
             .into_iter()
@@ -724,6 +750,7 @@ impl SkillLinkSection {
             })
             .collect::<Vec<_>>();
         dangling.sort_by(|left, right| left.path.cmp(&right.path));
+        pending.retain(|link| !dangling.iter().any(|other| other.path == link.path));
         let user_owned = skills::user_owned_directories(root)?
             .into_iter()
             .map(|directory| UserOwnedSkill {
@@ -740,9 +767,42 @@ impl SkillLinkSection {
             resolved,
             shadowed,
             dangling,
+            pending,
             user_owned,
         })
     }
+}
+
+fn pending_links(root: &Path, resolution: &skills::Resolution) -> Result<Vec<PendingSkillLink>> {
+    let mut pending = Vec::new();
+    for harness in skills::HARNESSES {
+        let dir = root.join(harness.dir);
+        let mut found = Vec::new();
+        for skill in &resolution.linked {
+            let change = match skills::link_action(&dir, skill)? {
+                None => continue,
+                Some(skills::LinkAction::Create(_)) => PendingChange::Create,
+                Some(skills::LinkAction::Replace(_)) => PendingChange::Replace,
+            };
+            found.push(PendingSkillLink {
+                name: skill.name.clone(),
+                path: workspace_relative(root, &dir.join(&skill.name)),
+                change,
+            });
+        }
+        for entry in skills::read_dir(&dir)? {
+            if skills::prunes(root, &dir, &entry, resolution) {
+                found.push(PendingSkillLink {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    path: workspace_relative(root, &entry.path()),
+                    change: PendingChange::Remove,
+                });
+            }
+        }
+        found.sort_by(|left, right| left.path.cmp(&right.path));
+        pending.extend(found);
+    }
+    Ok(pending)
 }
 
 impl ReportSection for SkillLinkSection {
@@ -751,7 +811,7 @@ impl ReportSection for SkillLinkSection {
     }
 
     fn has_finding(&self) -> bool {
-        !self.dangling.is_empty()
+        !self.dangling.is_empty() || !self.pending.is_empty()
     }
 
     fn render_human(&self, output: &mut String) {
@@ -778,6 +838,16 @@ impl ReportSection for SkillLinkSection {
         for link in &self.dangling {
             writeln!(output, "{:<24} dangling link at {}", link.name, link.path)
                 .expect("writing to a string cannot fail");
+        }
+        for link in &self.pending {
+            writeln!(
+                output,
+                "{:<24} {} link at {}; run `aw bootstrap`",
+                link.name,
+                link.change.label(),
+                link.path
+            )
+            .expect("writing to a string cannot fail");
         }
         for skill in &self.user_owned {
             writeln!(
@@ -810,6 +880,13 @@ impl ReportSection for SkillLinkSection {
         }
 
         #[derive(Serialize)]
+        struct PendingEntry<'a> {
+            skill: &'a str,
+            path: &'a str,
+            change: PendingChange,
+        }
+
+        #[derive(Serialize)]
         struct UserOwnedEntry<'a> {
             skill: &'a str,
             harness: &'static str,
@@ -821,6 +898,7 @@ impl ReportSection for SkillLinkSection {
             resolved: Vec<ResolvedEntry<'a>>,
             shadowed: Vec<ShadowedEntry<'a>>,
             dangling: Vec<PathEntry<'a>>,
+            pending: Vec<PendingEntry<'a>>,
             user_owned: Vec<UserOwnedEntry<'a>>,
         }
 
@@ -848,6 +926,15 @@ impl ReportSection for SkillLinkSection {
                 .map(|link| PathEntry {
                     skill: &link.name,
                     path: &link.path,
+                })
+                .collect(),
+            pending: self
+                .pending
+                .iter()
+                .map(|link| PendingEntry {
+                    skill: &link.name,
+                    path: &link.path,
+                    change: link.change,
                 })
                 .collect(),
             user_owned: self

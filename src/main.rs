@@ -75,7 +75,9 @@ enum Verb {
         /// Emit JSON (unstable during incubation).
         #[arg(long)]
         json: bool,
-        /// Exit non-zero when bootstrap-convergeable findings are present.
+        /// Exit non-zero on a missing member, configuration drift, a dead
+        /// pre-commit hook, agent memory left on, or a skill link that is
+        /// dangling or that `aw bootstrap` would change.
         #[arg(long)]
         exit_code: bool,
         /// Workspace root. Defaults to the nearest ancestor with a manifest.
