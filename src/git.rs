@@ -36,8 +36,14 @@ const SET_HEAD_TIMEOUT: Duration = PROBE_TIMEOUT;
 /// exists for a hook that hangs, and so an interrupt reaches the child.
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How long an interrupt keeps killing a child group that still has members.
-const INTERRUPT_KILL_LIMIT: Duration = Duration::from_millis(500);
+/// How long a child group has to end on SIGTERM before it is killed.
+const TERM_GRACE: Duration = Duration::from_millis(500);
+
+/// How long a child group that outlived `TERM_GRACE` keeps being killed.
+const KILL_LIMIT: Duration = Duration::from_millis(500);
+
+/// How long a running update may take to finish once `aw` is ending.
+const UPDATE_GRACE: Duration = Duration::from_secs(5);
 
 /// State files git leaves while an operation is part-way through, with the
 /// operation's name. `rebase-apply` also marks a `git am`.
@@ -352,53 +358,79 @@ pub fn ask_remote(
     )
 }
 
-/// SIGKILL an entire process group by its leader PID. Paired with a child
-/// spawned via `process_group(0)` — so its PID is also the group id — this
-/// reaps the transport and credential helpers `git` forks into the group, which
-/// a leader-only `Child::kill` would leave orphaned holding sockets or a TTY.
+/// End entire process groups by their leader PIDs: SIGTERM, on which `git`
+/// removes its lock files, then SIGKILL for whatever is left. Paired with a
+/// child spawned via `process_group(0)` — so its PID is also the group id —
+/// this reaches the transport and credential helpers `git` forks into the
+/// group, which a leader-only `Child::kill` would leave orphaned holding
+/// sockets or a TTY.
+///
+/// `each_poll` must reap any leader the caller owns: on Linux an unreaped
+/// leader keeps its group alive.
 ///
 /// A self-daemonizing helper that calls `setsid` (an SSH `ControlPersist`
 /// master, a credential-cache daemon) leaves the group by design and is out of
 /// reach; `GIT_ASKPASS`/`GIT_TERMINAL_PROMPT` already defang the credential
 /// case.
-///
-/// Returns whether the signal was delivered. It is not once the group is empty,
-/// nor, on macOS, once only zombies are left in it.
-fn kill_process_group(leader_pid: u32) -> bool {
-    let Ok(raw) = i32::try_from(leader_pid) else {
-        return false;
-    };
-    let Some(pgid) = rustix::process::Pid::from_raw(raw) else {
-        return false;
-    };
-    rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL).is_ok()
+fn end_groups(leaders: &[u32], mut each_poll: impl FnMut()) {
+    use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+
+    let mut alive: Vec<Pid> = leaders
+        .iter()
+        .filter_map(|&leader| Pid::from_raw(i32::try_from(leader).ok()?))
+        .collect();
+    // SIGTERM goes once, as sending it again restarts a hook's clean-up. A
+    // stopped group acts on it only after SIGCONT.
+    for &group in &alive {
+        let _ = kill_process_group(group, Signal::TERM);
+        let _ = kill_process_group(group, Signal::CONT);
+    }
+    let kill_from = Instant::now() + TERM_GRACE;
+    let deadline = kill_from + KILL_LIMIT;
+    loop {
+        each_poll();
+        let now = Instant::now();
+        // Signalling fails once the group is empty, and on macOS once only
+        // zombies are left in it. SIGKILL is repeated because one can miss a
+        // process that is being forked as it runs.
+        if now < kill_from {
+            alive.retain(|&group| test_kill_process_group(group).is_ok());
+        } else {
+            alive.retain(|&group| kill_process_group(group, Signal::KILL).is_ok());
+        }
+        if alive.is_empty() || now >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
-/// PIDs (== process-group ids) of the bounded git children currently running.
-/// Read by the interrupt forwarder so a Ctrl-C tears every child group down
-/// instead of orphaning it — the same teardown a timeout performs.
+/// PIDs (== process-group ids) of the bounded git children currently running,
+/// each with whether it is an update of a working tree. Read by the interrupt
+/// forwarder so that a signal ending `aw` reaches every child group instead of
+/// orphaning it.
 ///
 /// A set rather than a single slot because `aw sync` fetches concurrently: with
 /// one slot the child that started last would be the only one an interrupt
 /// could reach, and every fetch still in flight beside it would orphan.
-static ACTIVE_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+static ACTIVE_GROUPS: Mutex<Vec<(i32, bool)>> = Mutex::new(Vec::new());
 
 /// Lock the registry, taking a poisoned mutex's contents rather than panicking:
 /// a panic on one fetch thread must not cost the interrupt forwarder its reach
 /// over the children the other threads are still running.
-fn active_groups() -> MutexGuard<'static, Vec<i32>> {
+fn active_groups() -> MutexGuard<'static, Vec<(i32, bool)>> {
     ACTIVE_GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Record an active bounded child group for the interrupt forwarder, removing
-/// it on drop so an interrupt after the child is reaped kills nothing.
+/// it on drop so an interrupt after that signals nothing.
 struct ActiveGroup(i32);
 
 impl ActiveGroup {
-    fn record(groups: &mut Vec<i32>, leader_pid: u32) -> Self {
+    fn record(groups: &mut Vec<(i32, bool)>, leader_pid: u32, update: bool) -> Self {
         let pgid = i32::try_from(leader_pid).unwrap_or(0);
         if pgid > 0 {
-            groups.push(pgid);
+            groups.push((pgid, update));
         }
         Self(pgid)
     }
@@ -408,9 +440,9 @@ impl Drop for ActiveGroup {
     fn drop(&mut self) {
         // Remove this child's own entry only. `swap_remove` is safe here
         // because the registry is a set of live groups with no meaningful
-        // order — the forwarder kills all of them.
+        // order — the forwarder ends all of them.
         let mut groups = active_groups();
-        if let Some(index) = groups.iter().position(|&pgid| pgid == self.0) {
+        if let Some(index) = groups.iter().position(|&(pgid, _)| pgid == self.0) {
             groups.swap_remove(index);
         }
     }
@@ -418,10 +450,10 @@ impl Drop for ActiveGroup {
 
 /// Spawn under the registry lock. Outside it, an interrupt can miss the new
 /// child, and on macOS a sibling spawn can inherit its stderr pipe.
-fn spawn_recorded(command: &mut Command) -> io::Result<(Child, ActiveGroup)> {
+fn spawn_recorded(command: &mut Command, update: bool) -> io::Result<(Child, ActiveGroup)> {
     let mut groups = active_groups();
     let child = command.spawn()?;
-    let active = ActiveGroup::record(&mut groups, child.id());
+    let active = ActiveGroup::record(&mut groups, child.id(), update);
     Ok((child, active))
 }
 
@@ -436,57 +468,102 @@ fn interrupt_target_from(pgid: i32) -> Option<u32> {
     }
 }
 
-/// Forward an interactive interrupt to every active bounded child group.
+/// Forward a signal that ends `aw` to every active bounded child group.
 ///
 /// `process_group(0)` moves each bounded git child into its own group, out of
 /// the terminal's foreground group, so a Ctrl-C would otherwise reach only `aw`
 /// and orphan the children and their helpers. This installs a listener thread
-/// that, on SIGINT or SIGTERM, kills every recorded child group, then exits with
-/// the conventional signal status. The reaction runs off the handler, so the
-/// group kills need no async-signal-safety dance.
+/// that, on SIGINT, SIGTERM, SIGHUP or SIGQUIT, ends every recorded child group,
+/// an update only after `UPDATE_GRACE` or a second signal other than SIGHUP, then
+/// exits with the conventional signal status. The reaction runs off the handler,
+/// so it needs no async-signal-safety dance.
+///
+/// A SIGHUP or SIGQUIT that was ignored when `aw` started stays ignored, as
+/// under `nohup`.
 pub fn install_interrupt_forwarder() {
-    use signal_hook::consts::{SIGINT, SIGTERM};
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use signal_hook::iterator::Signals;
 
-    let Ok(mut signals) = Signals::new([SIGINT, SIGTERM]) else {
+    let heeded = [SIGHUP, SIGQUIT]
+        .into_iter()
+        .filter(|&signal| !starts_ignored(signal));
+    let Ok(mut signals) = Signals::new([SIGINT, SIGTERM].into_iter().chain(heeded)) else {
         return;
     };
     std::thread::spawn(move || {
-        // The first interrupt is terminal: forward it to the child groups, then
-        // exit with the conventional status. `aw` does no interruptible work
-        // that should survive a second Ctrl-C.
-        if let Some(signal) = signals.forever().next() {
-            // Held until the exit: releasing it earlier lets a child start
-            // after the kills.
-            let recorded = active_groups();
-            let mut alive: Vec<u32> = recorded
-                .iter()
-                .copied()
-                .filter_map(interrupt_target_from)
-                .collect();
-            // One kill can miss a process that is being forked as it runs.
-            let deadline = Instant::now() + INTERRUPT_KILL_LIMIT;
-            loop {
-                alive.retain(|&leader| kill_process_group(leader));
-                if alive.is_empty() || Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            std::process::exit(128 + signal);
-        }
+        let Some(signal) = signals.forever().next() else {
+            return;
+        };
+        // One closed terminal can send SIGHUP twice: from the kernel and from zsh.
+        end_recorded_groups_and_exit(128 + signal, || {
+            signals.pending().any(|signal| signal != SIGHUP)
+        });
     });
+}
+
+/// Whether `signal` is set to be ignored.
+#[allow(unsafe_code)]
+fn starts_ignored(signal: i32) -> bool {
+    // SAFETY: a zeroed `sigaction` is a valid value, and with a null new action
+    // the call only writes the current one into it.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &raw mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// End every recorded child group and exit with `code`. An update is first given
+/// `UPDATE_GRACE` to finish, unless `hurried` reports that it must not wait.
+fn end_recorded_groups_and_exit(code: i32, mut hurried: impl FnMut() -> bool) -> ! {
+    // Held until the exit: releasing it earlier lets a child start after the
+    // signals.
+    let recorded = active_groups();
+    let leaders = |updates: bool| -> Vec<u32> {
+        recorded
+            .iter()
+            .filter(|&&(_, update)| update == updates)
+            .filter_map(|&(pgid, _)| interrupt_target_from(pgid))
+            .collect()
+    };
+    let mut updates = leaders(true);
+    let deadline = Instant::now() + UPDATE_GRACE;
+    end_groups(&leaders(false), || {});
+    while !updates.is_empty() && Instant::now() < deadline && !hurried() {
+        std::thread::sleep(Duration::from_millis(1));
+        // The thread waiting on an update reaps it without taking the registry.
+        updates.retain(|&leader| group_exists(leader));
+    }
+    end_groups(&updates, || {});
+    std::process::exit(code);
+}
+
+fn group_exists(leader: u32) -> bool {
+    i32::try_from(leader)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|group| rustix::process::test_kill_process_group(group).is_ok())
 }
 
 /// Run a child with a deadline, continuously draining but retaining only a
 /// bounded diagnostic. The child leads its own process group so a timeout can
 /// terminate the whole group, not just the `git` leader.
 fn run_bounded(command: &mut Command, timeout: Duration) -> io::Result<Option<BoundedOutput>> {
+    run_in_group(command, timeout, false)
+}
+
+/// `run_bounded`, where `update` marks a command that writes a working tree and
+/// so may finish after a signal.
+fn run_in_group(
+    command: &mut Command,
+    timeout: Duration,
+    update: bool,
+) -> io::Result<Option<BoundedOutput>> {
     let (mut stderr, stderr_writer) = UnixStream::pair()?;
     stderr.set_nonblocking(true)?;
     let stderr_writer: OwnedFd = stderr_writer.into();
     command.stderr(Stdio::from(stderr_writer)).process_group(0);
-    let (mut child, active) = spawn_recorded(command)?;
+    let (mut child, active) = spawn_recorded(command, update)?;
     let mut bytes = Vec::new();
     let mut truncated = false;
     let status = wait_for_child(
@@ -525,10 +602,11 @@ fn drain_stderr(
     }
 }
 
-/// Takes ownership of the `ActiveGroup` guard and drops it the instant the
-/// child is reaped: once reaped the pgid can be recycled, so the interrupt
-/// forwarder must stop advertising it before the caller spends time draining
-/// stderr, or a Ctrl-C then could signal a stranger's group.
+/// Takes ownership of the `ActiveGroup` guard. When the child exits by itself
+/// the guard is dropped at once: the pgid can then be recycled, and a Ctrl-C
+/// while the caller drains stderr could signal a stranger's group. On a timeout
+/// the guard is held until the group has ended, so an interrupt still reaches
+/// it.
 fn wait_for_child(
     child: &mut Child,
     stderr: &mut UnixStream,
@@ -546,7 +624,11 @@ fn wait_for_child(
                 return Ok(Some(status));
             }
             None if Instant::now() >= deadline => {
-                kill_process_group(child.id());
+                end_groups(&[child.id()], || {
+                    let _ = child.try_wait();
+                    // A clean-up that prints blocks once the socket is full.
+                    let _ = drain_stderr(stderr, bytes, truncated);
+                });
                 let _ = child.wait();
                 drop(active);
                 return Ok(None);
@@ -938,7 +1020,7 @@ pub fn merge_ff_only(dir: &Path) -> Result<std::result::Result<(), String>> {
         .stdout(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "true");
-    let result = run_bounded(&mut command, MERGE_TIMEOUT)
+    let result = run_in_group(&mut command, MERGE_TIMEOUT, true)
         .with_context(|| format!("waiting for git merge in {}", dir.display()))?;
     Ok(command_outcome(result, "git merge", MERGE_TIMEOUT))
 }
@@ -987,7 +1069,7 @@ pub fn probe_remote(url: &str, branch: Option<&str>) -> RemoteProbe {
         .env("GIT_ASKPASS", "true")
         .process_group(0);
 
-    let Ok((mut child, active)) = spawn_recorded(&mut command) else {
+    let Ok((mut child, active)) = spawn_recorded(&mut command, false) else {
         return RemoteProbe::Unreachable("could not run git".to_owned());
     };
 
@@ -1017,7 +1099,9 @@ pub fn probe_remote(url: &str, branch: Option<&str>) -> RemoteProbe {
                 return classify_probe(status.success(), stderr);
             }
             Ok(None) if Instant::now() >= deadline => {
-                kill_process_group(child.id());
+                end_groups(&[child.id()], || {
+                    let _ = child.try_wait();
+                });
                 let _ = child.wait();
                 drop(active);
                 return RemoteProbe::Unreachable(format!(
@@ -1312,6 +1396,60 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// Run `script` past its limit, with a SIGTERM trap that runs `clean_up`
+    /// and then leaves a marker, and report whether the marker is there.
+    fn cleans_up_on_timeout(clean_up: &str, script: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("cleaned");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!(
+            "trap '{clean_up} : >\"$0\"; exit 0' TERM; {script}"
+        ));
+        command.arg(&marker);
+
+        let output = run_bounded(&mut command, Duration::from_millis(700)).unwrap();
+        assert!(output.is_none(), "the command should have timed out");
+        marker.exists()
+    }
+
+    #[test]
+    fn bounded_timeout_lets_the_child_clean_up() {
+        assert!(cleans_up_on_timeout("", "sleep 30 & wait"));
+    }
+
+    #[test]
+    fn bounded_timeout_lets_a_stopped_child_clean_up() {
+        assert!(cleans_up_on_timeout("", "kill -STOP $$; sleep 30 & wait"));
+    }
+
+    #[test]
+    fn bounded_timeout_drains_stderr_while_the_child_cleans_up() {
+        assert!(cleans_up_on_timeout(
+            "dd if=/dev/zero bs=1000 count=400 >&2 2>/dev/null;",
+            "sleep 30 & wait"
+        ));
+    }
+
+    #[test]
+    fn bounded_timeout_kills_a_child_that_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!(
+            "trap '' TERM; printf '%s' \"$$\" > '{}'; sleep 30",
+            pidfile.display()
+        ));
+
+        let output = run_bounded(&mut command, Duration::from_millis(700)).unwrap();
+        assert!(output.is_none(), "the command should have timed out");
+
+        let pid = rustix::process::Pid::from_raw(read_pid(&pidfile)).expect("valid pid");
+        assert_eq!(
+            rustix::process::getpgid(Some(pid)),
+            Err(rustix::io::Errno::SRCH)
+        );
+    }
+
     #[test]
     fn bounded_command_caps_stderr_while_the_child_runs() {
         let mut command = Command::new("sh");
@@ -1490,9 +1628,9 @@ mod tests {
     fn concurrent_groups_register_and_retire_independently() {
         const OUTER: i32 = i32::MAX - 1;
         const INNER: i32 = i32::MAX - 2;
-        let holds = |pgid: i32| active_groups().contains(&pgid);
+        let holds = |pgid: i32| active_groups().contains(&(pgid, false));
 
-        let record = |pgid: u32| ActiveGroup::record(&mut active_groups(), pgid);
+        let record = |pgid: u32| ActiveGroup::record(&mut active_groups(), pgid, false);
 
         let outer = record(OUTER.try_into().unwrap());
         let inner = record(INNER.try_into().unwrap());

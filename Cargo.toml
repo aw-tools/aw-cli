@@ -19,6 +19,9 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # The gitignore matcher alone, for `.awlintignore`; its directory walker is unused.
 ignore = "0.4"
+# Only to read whether a signal is ignored, which neither rustix nor signal-hook
+# reports.
+libc = "0.2"
 # Group-wide signalling: std's Child::kill reaches only the leader PID, so
 # terminating the child's whole process group on a timeout needs a negative-PID
 # kill, which rustix wraps without reintroducing unsafe. `termios` supplies the
@@ -27,8 +30,8 @@ rustix = { version = "1", features = ["process", "termios"] }
 # Manifest is the single source of truth; parsed once into typed structs.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Forward an interactive Ctrl-C to the bounded child group: the thread-based
-# API reacts off the handler, so the group kill runs without unsafe.
+# Forward a signal that ends `aw` to the bounded child groups: the thread-based
+# API reacts off the handler, so signalling them needs no unsafe.
 signal-hook = "0.3"
 toml = "0.9"
 toml_edit = "0.22"
