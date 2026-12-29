@@ -113,14 +113,14 @@ CHANGELOG.md
 .seedignore
 EOF
 git -C "$WORK/seed-template" add -A
-git -C "$WORK/seed-template" -c user.name=t -c user.email=t@t commit -qm init
-git -C "$WORK/seed-template" tag fixture-v1
-git -C "$WORK/seed-template" tag release
+git -C "$WORK/seed-template" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm init
+git -C "$WORK/seed-template" -c tag.gpgsign=false tag fixture-v1
+git -C "$WORK/seed-template" -c tag.gpgsign=false tag release
 git -C "$WORK/seed-template" switch -qc release
 echo 'branch release' >"$WORK/seed-template/branch-release.txt"
 git -C "$WORK/seed-template" add -f branch-release.txt
 git -C "$WORK/seed-template" -c user.name=t -c user.email=t@t \
-	commit -qm 'branch release'
+	-c commit.gpgsign=false commit -qm 'branch release'
 RELEASE_SHA="$(git -C "$WORK/seed-template" rev-parse HEAD)"
 git -C "$WORK/seed-template" switch -q main
 git clone -q --bare "$WORK/seed-template" "$WORK/origins/template.git"
@@ -129,13 +129,13 @@ git clone -q "$WORK/seed-template" "$WORK/seed-conflicting-template"
 echo 'must never reach the target' >"$WORK/seed-conflicting-template/conflicting-source.txt"
 git -C "$WORK/seed-conflicting-template" add conflicting-source.txt
 git -C "$WORK/seed-conflicting-template" -c user.name=t -c user.email=t@t \
-	commit -qm 'conflicting source'
+	-c commit.gpgsign=false commit -qm 'conflicting source'
 git clone -q --bare "$WORK/seed-conflicting-template" "$WORK/origins/conflicting-template.git"
 git clone -q "$WORK/seed-template" "$WORK/seed-invalid-template"
 printf '[workspace\n' >"$WORK/seed-invalid-template/workspace.toml"
 git -C "$WORK/seed-invalid-template" add workspace.toml
 git -C "$WORK/seed-invalid-template" -c user.name=t -c user.email=t@t \
-	commit -qm 'invalid manifest'
+	-c commit.gpgsign=false commit -qm 'invalid manifest'
 git clone -q --bare "$WORK/seed-invalid-template" "$WORK/origins/invalid-template.git"
 
 # Four member repositories. The shared skills repository is an ordinary member
@@ -176,7 +176,7 @@ for name in alpha beta gamma skills; do
 		;;
 	esac
 	git -C "$WORK/seed-$name" add -A
-	git -C "$WORK/seed-$name" -c user.name=t -c user.email=t@t commit -qm init
+	git -C "$WORK/seed-$name" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm init
 	git -C "$WORK/seed-$name" push -q "$WORK/origins/$name.git" HEAD:main
 done
 
@@ -188,13 +188,13 @@ for name in ahead behind divergent dirty missing; do
 	GIT_AUTHOR_DATE=2000-01-01T00:00:00Z \
 		GIT_COMMITTER_DATE=2000-01-01T00:00:00Z \
 		git -C "$WORK/seed-$name" -c user.name=t -c user.email=t@t \
-			commit -qm base
+			-c commit.gpgsign=false commit -qm base
 	echo "$name origin" >>"$WORK/seed-$name/file.txt"
 	git -C "$WORK/seed-$name" add file.txt
 	GIT_AUTHOR_DATE=2000-01-01T00:00:01Z \
 		GIT_COMMITTER_DATE=2000-01-01T00:00:01Z \
 		git -C "$WORK/seed-$name" -c user.name=t -c user.email=t@t \
-			commit -qm origin
+			-c commit.gpgsign=false commit -qm origin
 	git -C "$WORK/seed-$name" push -q "$WORK/origins/$name.git" HEAD:main
 done
 
@@ -286,7 +286,7 @@ EOF
 	echo 'ahead local' >>"$WORK/status.workspace/ahead/file.txt"
 	git -C "$WORK/status.workspace/ahead" add file.txt
 	git -C "$WORK/status.workspace/ahead" -c user.name=t -c user.email=t@t \
-		commit -qm local
+		-c commit.gpgsign=false commit -qm local
 
 	git -C "$WORK/status.workspace/behind" reset -q --hard HEAD^
 
@@ -294,7 +294,7 @@ EOF
 	echo 'divergent local' >>"$WORK/status.workspace/divergent/file.txt"
 	git -C "$WORK/status.workspace/divergent" add file.txt
 	git -C "$WORK/status.workspace/divergent" -c user.name=t -c user.email=t@t \
-		commit -qm local
+		-c commit.gpgsign=false commit -qm local
 	# Divergent has never been fetched and now has no clone entry either, so it
 	# is the repository whose measurement age cannot be established at all.
 	rm -f "$WORK/status.workspace/divergent/.git/logs/HEAD"
@@ -644,7 +644,7 @@ EOF
 git clone -q "$WORK/origins/alpha.git" "$WORK/adopt.workspace/members/alpha"
 # A tag whose short name collides with the branch must not change the branch
 # name adopt records.
-git -C "$WORK/adopt.workspace/members/alpha" tag main
+git -C "$WORK/adopt.workspace/members/alpha" -c tag.gpgsign=false tag main
 COMMITS_BEFORE="$(git -C "$WORK/adopt.workspace" rev-list --all --count)"
 
 (
@@ -973,7 +973,7 @@ git init -q --bare --initial-branch=main "$WORK/develop.git"
 git init -q --initial-branch=develop "$WORK/seed-develop"
 echo develop >"$WORK/seed-develop/file.txt"
 git -C "$WORK/seed-develop" add file.txt
-git -C "$WORK/seed-develop" -c user.name=t -c user.email=t@t commit -qm develop
+git -C "$WORK/seed-develop" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm develop
 git -C "$WORK/seed-develop" push -q "$WORK/develop.git" HEAD:develop
 
 "$AW" init --trust-template --template "$WORK/seed-template" \
@@ -1387,8 +1387,8 @@ git clone -q "$WORK/gamma-sync.git" "$WORK/gamma-upstream"
 echo "gamma remote update" >>"$WORK/gamma-upstream/file.txt"
 git -C "$WORK/gamma-upstream" add file.txt
 git -C "$WORK/gamma-upstream" -c user.name=t -c user.email=t@t \
-	commit -qm "remote update"
-git -C "$WORK/gamma-upstream" tag sync-marker
+	-c commit.gpgsign=false commit -qm "remote update"
+git -C "$WORK/gamma-upstream" -c tag.gpgsign=false tag sync-marker
 git -C "$WORK/gamma-upstream" push -q origin HEAD:main refs/tags/sync-marker
 GAMMA_REMOTE_HEAD="$(git -C "$WORK/gamma-upstream" rev-parse HEAD)"
 
@@ -1521,7 +1521,7 @@ assert "sync counts only members in the verify tally" \
 # to refresh the remote-tracking ref without moving the checkout.
 git -C "$WORK/demo.workspace" add README.md
 git -C "$WORK/demo.workspace" -c user.name=t -c user.email=t@t \
-	commit -qm "workspace layer"
+	-c commit.gpgsign=false commit -qm "workspace layer"
 git init -q --bare "$WORK/workspace-origin.git"
 git -C "$WORK/workspace-origin.git" symbolic-ref HEAD refs/heads/trunk
 git -C "$WORK/demo.workspace" remote add origin "$WORK/workspace-origin.git"
@@ -1530,7 +1530,7 @@ git clone -q "$WORK/workspace-origin.git" "$WORK/workspace-upstream"
 echo "layer update" >>"$WORK/workspace-upstream/README.md"
 git -C "$WORK/workspace-upstream" add README.md
 git -C "$WORK/workspace-upstream" -c user.name=t -c user.email=t@t \
-	commit -qm "layer update"
+	-c commit.gpgsign=false commit -qm "layer update"
 git -C "$WORK/workspace-upstream" push -q origin HEAD:trunk
 WORKSPACE_REMOTE_HEAD="$(git -C "$WORK/workspace-upstream" rev-parse HEAD)"
 WORKSPACE_HEAD_BEFORE="$(git -C "$WORK/demo.workspace" rev-parse HEAD)"
@@ -1698,7 +1698,7 @@ ff_advance_origin() { # name, file
 	echo "$1 upstream" >"$WORK/ff-upstream-$1/$2"
 	git -C "$WORK/ff-upstream-$1" add "$2"
 	git -C "$WORK/ff-upstream-$1" -c user.name=t -c user.email=t@t \
-		commit -qm "upstream $1"
+		-c commit.gpgsign=false commit -qm "upstream $1"
 	git -C "$WORK/ff-upstream-$1" push -q origin HEAD:main
 }
 
@@ -1719,7 +1719,7 @@ case_fast_forward() {
 git init -q --initial-branch=main "$WORK/ff-seed"
 echo base >"$WORK/ff-seed/file.txt"
 git -C "$WORK/ff-seed" add file.txt
-git -C "$WORK/ff-seed" -c user.name=t -c user.email=t@t commit -qm base
+git -C "$WORK/ff-seed" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm base
 mkdir -p "$WORK/ff-origins"
 for name in $FF_PRESENT absent; do
 	printf '\n[[repo]]\npath = "%s"\nurl = "%s"\n' \
@@ -1750,17 +1750,17 @@ git -C "$M/noupstream" branch -q --unset-upstream
 git clone -q "$WORK/ff-origins/elsewhere.git" "$WORK/ff-upstream-elsewhere"
 echo 'release upstream' >"$WORK/ff-upstream-elsewhere/file.txt"
 git -C "$WORK/ff-upstream-elsewhere" -c user.name=t -c user.email=t@t \
-	commit -qam 'upstream release'
+	-c commit.gpgsign=false commit -qam 'upstream release'
 git -C "$WORK/ff-upstream-elsewhere" push -q origin HEAD:release
 git -C "$M/elsewhere" config branch.main.merge refs/heads/release
 # A tag and a local branch whose short names collide with main and origin/main
 # must not hide that the member is on its default branch.
-git -C "$M/tagged" tag main
+git -C "$M/tagged" -c tag.gpgsign=false tag main
 git -C "$M/tagged" update-ref refs/heads/origin/main HEAD
 echo 'local edit' >>"$M/dirty/file.txt"
 git -C "$M/picking" rev-parse HEAD >"$M/picking/.git/CHERRY_PICK_HEAD"
 echo 'local commit' >>"$M/diverged/file.txt"
-git -C "$M/diverged" -c user.name=t -c user.email=t@t commit -qam local
+git -C "$M/diverged" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qam local
 
 ff_snapshot before
 if "$AW" ff --dry-run --concurrency 1 "$M" >"$WORK/ff-dry.log" 2>&1; then
@@ -1850,7 +1850,7 @@ git clone -q "$WORK/gamma-readonly.git" "$WORK/gamma-upstream"
 echo "gamma remote update" >>"$WORK/gamma-upstream/file.txt"
 git -C "$WORK/gamma-upstream" add file.txt
 git -C "$WORK/gamma-upstream" -c user.name=t -c user.email=t@t \
-	commit -qm "remote update"
+	-c commit.gpgsign=false commit -qm "remote update"
 git -C "$WORK/gamma-upstream" push -q origin HEAD:main
 
 git -C "$WORK/demo.workspace/alpha" remote set-url origin \
