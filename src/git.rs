@@ -43,7 +43,7 @@ const TERM_GRACE: Duration = Duration::from_millis(500);
 /// How long a child group that outlived `TERM_GRACE` keeps being killed.
 const KILL_LIMIT: Duration = Duration::from_millis(500);
 
-/// How long a running update may take to finish once `aw` is ending.
+/// How long a running update may take to finish once a signal is ending `aw`.
 const UPDATE_GRACE: Duration = Duration::from_secs(5);
 
 /// State files git leaves while an operation is part-way through, with the
