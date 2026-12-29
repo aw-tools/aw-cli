@@ -437,6 +437,144 @@ fn init_again_changes_nothing_whatever_applied_records() {
     }
 }
 
+// --- init: the template address ---------------------------------------------
+
+/// Commit all of `dir` and tag it, unsigned.
+fn release(dir: &Path, changes: &[u32], tag: &str) {
+    write_changelog(dir, changes);
+    git_in(dir, &["add", "-A", "--force"]);
+    git_in(dir, &["-c", "commit.gpgsign=false", "commit", "-qm", tag]);
+    git_in(dir, &["-c", "tag.gpgsign=false", "tag", tag]);
+}
+
+/// A template at `root/name`, released as `v0.7.0`.
+fn released_template(root: &Path, name: &str) -> std::path::PathBuf {
+    let seed = root.join(name);
+    std::fs::create_dir(&seed).expect("template dir");
+    std::fs::write(seed.join(".gitignore"), "*\n").expect("gitignore");
+    write_manifest(&seed, "CHANGEME", "");
+    git_in(&seed, &["init", "-q", "--initial-branch=main"]);
+    release(&seed, &[1], "v0.7.0");
+    seed
+}
+
+fn recorded_url(target: &Path) -> String {
+    let text = std::fs::read_to_string(target.join("workspace.toml")).expect("manifest");
+    let manifest: toml_edit::DocumentMut = text.parse().expect("manifest parses");
+    let url = manifest["template"]["url"]
+        .as_str()
+        .expect("a recorded url");
+    url.to_owned()
+}
+
+#[test]
+fn init_records_a_relative_template_path_as_an_absolute_one() {
+    for (on_disk, typed, from, recorded) in [
+        ("tpl", "./tpl@v0.7.0", "", "tpl"),
+        ("tpl", "./tpl", "", "tpl"),
+        ("tpl", "tpl", "", "tpl"),
+        ("tpl", "../tpl", "sub", "tpl"),
+        ("tpl.git", "./tpl", "", "tpl"),
+        ("tpl.git", "tpl@v0.7.0", "", "tpl"),
+        ("v:1", "v:1", "", "v:1"),
+    ] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical");
+        let seed = released_template(&root, on_disk);
+        let from = root.join(from);
+        std::fs::create_dir_all(&from).expect("working folder");
+        let target = root.join("one.ws");
+        let init = || {
+            let mut command = aw();
+            command
+                .current_dir(&from)
+                .arg("init")
+                .arg(&target)
+                .args(["--template", typed]);
+            command
+        };
+
+        init().arg("--trust-template").assert().success();
+        assert_eq!(
+            recorded_url(&target),
+            root.join(recorded).to_str().expect("UTF-8"),
+            "{typed}"
+        );
+        let first = std::fs::read(target.join("workspace.toml")).expect("manifest");
+        init().assert().success();
+        let second = std::fs::read(target.join("workspace.toml")).expect("manifest");
+        assert_eq!(second, first, "{typed}");
+
+        release(&seed, &[2, 1], "v0.8.0");
+        aw().env_remove("AW_NO_UPDATE_CHECK")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .current_dir(&target)
+            .arg("sync")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("template v0.8.0 is available"));
+    }
+}
+
+#[test]
+fn init_again_keeps_a_recorded_relative_template_path() {
+    for on_disk in ["tpl", "tpl.git"] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        released_template(temp.path(), on_disk);
+        let target = temp.path().join("one.ws");
+        let init = || {
+            let mut command = aw();
+            command
+                .current_dir(temp.path())
+                .args(["init", "one.ws", "--template", "./tpl"]);
+            command
+        };
+        init().arg("--trust-template").assert().success();
+        let manifest = target.join("workspace.toml");
+        let written = std::fs::read_to_string(&manifest).expect("manifest");
+        let absolute = toml_edit::value(recorded_url(&target)).to_string();
+        let relative = written.replace(&format!("url = {}", absolute.trim()), "url = \"./tpl\"");
+        assert_ne!(relative, written);
+        std::fs::write(&manifest, &relative).expect("record as typed");
+
+        init()
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("Use this template?").not());
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("manifest"),
+            relative
+        );
+    }
+}
+
+#[test]
+fn init_refuses_credentials_behind_a_git_helper_prefix() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    server.set_nonblocking(true).expect("nonblocking");
+    let address = server.local_addr().expect("address");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let target = temp.path().join("one.ws");
+    for url in [
+        format!("http::http://user:pw@{address}/x"),
+        format!("https::https://user:pw@{address}/x"),
+        format!("HTTP::HTTP://user:pw@{address}/x"),
+        format!("http::user:pw@{address}/x"),
+        format!("http::http::http://user:pw@{address}/x"),
+    ] {
+        aw().args(["init", "--trust-template", "--template", &url])
+            .arg(&target)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "HTTP(S) template URLs must not contain credentials, query strings, or fragments",
+            ));
+        assert!(!target.exists(), "{url}");
+        let connection = server.accept().map(drop).map_err(|error| error.kind());
+        assert_eq!(connection, Err(std::io::ErrorKind::WouldBlock), "{url}");
+    }
+}
+
 // --- adopt: rejection paths -------------------------------------------------
 
 #[test]
