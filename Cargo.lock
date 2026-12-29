@@ -96,6 +96,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "ignore",
+ "libc",
  "predicates",
  "rustix",
  "serde",

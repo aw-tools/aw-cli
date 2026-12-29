@@ -2919,3 +2919,237 @@ fn doctor_interrupted_while_probes_are_forking_leaves_no_process() {
         .expect("pgrep");
     assert_eq!(String::from_utf8_lossy(&found.stdout), "");
 }
+
+/// Wait until each of `a` to `d` has made its `up.` file in `dir`.
+fn await_members(aw: &mut std::process::Child, dir: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for name in ["a", "b", "c", "d"] {
+        while !dir.join(format!("up.{name}")).exists() {
+            let ended = aw.try_wait().expect("try_wait");
+            assert_eq!(ended, None, "aw ended before every member started");
+            assert!(std::time::Instant::now() < deadline, "no start for {name}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+fn send(signal: &str, aw: &std::process::Child) {
+    let sent = std::process::Command::new("kill")
+        .args([format!("-{signal}"), aw.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(sent.success(), "kill -{signal}");
+}
+
+#[test]
+fn each_ending_signal_ends_doctor_with_its_code_and_leaves_no_process() {
+    use signal_hook::consts::{SIGHUP, SIGQUIT};
+    // `aw` leaves alone a signal that whatever started the suite ignores. A
+    // signal caught here is reset for the programs this process starts.
+    for signal in [SIGHUP, SIGQUIT] {
+        signal_hook::flag::register(signal, std::sync::Arc::default()).expect("register");
+    }
+    let tag = 20_000_000 + std::process::id();
+    for (signal, code) in [("INT", 130), ("TERM", 143), ("HUP", 129), ("QUIT", 131)] {
+        let probes = Probes::new(
+            &["a", "b", "c", "d"],
+            "",
+            &format!("touch \"$root/up.$name\"; sleep {tag}"),
+        );
+        let aw = probes
+            .command()
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("run aw doctor");
+        let folder = probes.root.path().file_name().expect("temp dir name");
+        let mut run = Interrupted {
+            aw,
+            pattern: format!("{}/ssh|sleep {tag}", folder.to_string_lossy()),
+        };
+        await_members(&mut run.aw, probes.root.path());
+
+        send(signal, &run.aw);
+
+        let status = run.aw.wait().expect("wait");
+        assert_eq!(status.code(), Some(code), "{signal}: {status:?}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let found = std::process::Command::new("pgrep")
+            .args(["-f", &run.pattern])
+            .output()
+            .expect("pgrep");
+        assert_eq!(String::from_utf8_lossy(&found.stdout), "", "{signal}");
+    }
+}
+
+#[test]
+fn a_sighup_ignored_from_the_start_leaves_doctor_running() {
+    let probes = Probes::new(
+        &["a", "b", "c", "d"],
+        "",
+        "touch \"$root/up.$name\"\n\
+         n=0\n\
+         while [ ! -e \"$root/release\" ] && [ $n -lt 100 ]; do n=$((n + 1)); sleep 0.05; done",
+    );
+    let aw = probes.command();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
+        .arg(aw.get_program())
+        .args(aw.get_args())
+        .stdout(std::process::Stdio::piped());
+    for (name, value) in aw.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let mut child = command.spawn().expect("run aw doctor");
+    await_members(&mut child, probes.root.path());
+
+    send("HUP", &child);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::fs::write(probes.root.path().join("release"), "").expect("release");
+
+    let output = child.wait_with_output().expect("wait for aw");
+    assert_eq!(
+        remote_lines(&String::from_utf8_lossy(&output.stdout)),
+        ["a", "b", "c", "d"].map(|name| ("PASS", name))
+    );
+}
+
+// --- fast-forward: interrupts -----------------------------------------------
+
+const SLOW: [&str; 4] = ["a", "b", "c", "d"];
+
+/// Members one commit behind, whose update makes `up.<name>` in `root` and
+/// then, unless `root` holds `release`, runs `hold` before it writes its file.
+fn slow_members(root: &Path, hold: &str) -> std::path::PathBuf {
+    let workspace = root.join("ws");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let mut manifest = String::new();
+    for name in SLOW {
+        let remote = root.join(format!("{name}.git"));
+        let remote = remote.to_str().expect("utf-8 path");
+        write!(
+            manifest,
+            "\n[[repo]]\npath = \"{name}\"\nurl = \"{remote}\"\n"
+        )
+        .expect("write to a string");
+        let member = workspace.join(name);
+        git_in(
+            root,
+            &["init", "--quiet", "--bare", "--initial-branch=main", remote],
+        );
+        git_in(&workspace, &["clone", "--quiet", remote, name]);
+        std::fs::write(member.join(".gitattributes"), "slow filter=slow\n").expect("attributes");
+        git_in(&member, &["add", "."]);
+        git_in(&member, &["commit", "--quiet", "-m", "1"]);
+        git_in(&member, &["push", "--quiet", "-u", "origin", "HEAD"]);
+        git_in(&member, &["remote", "set-head", "origin", "-a"]);
+        std::fs::write(member.join("slow"), "x\n").expect("slow file");
+        git_in(&member, &["add", "."]);
+        git_in(&member, &["commit", "--quiet", "-m", "2"]);
+        git_in(&member, &["push", "--quiet"]);
+        git_in(&member, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        let smudge = format!(
+            "sh -c 'touch \"{}/up.{name}\"; [ -e \"{0}/release\" ] || {hold}; cat'",
+            root.display()
+        );
+        git_in(&member, &["config", "filter.slow.smudge", &smudge]);
+    }
+    write_manifest(&workspace, "w", &manifest);
+    workspace
+}
+
+fn fast_forward(workspace: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"));
+    command
+        .arg("fast-forward")
+        .arg(workspace)
+        .env("AW_NO_UPDATE_CHECK", "1");
+    command
+}
+
+/// Interrupt `aw fast-forward` once all four updates are running, and check
+/// that it is still waiting for them a while later.
+fn interrupted_updates(root: &Path, workspace: &Path, pattern: String) -> Interrupted {
+    let aw = fast_forward(workspace)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("run aw fast-forward");
+    let mut run = Interrupted { aw, pattern };
+    await_members(&mut run.aw, root);
+    send("INT", &run.aw);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let ended = run.aw.try_wait().expect("try_wait");
+    assert_eq!(ended, None, "aw did not wait for the updates");
+    run
+}
+
+fn assert_no_index_lock(workspace: &Path) {
+    for name in SLOW {
+        let lock = workspace.join(name).join(".git/index.lock");
+        assert!(!lock.exists(), "{name} keeps its index lock");
+    }
+}
+
+#[test]
+fn an_update_running_at_an_interrupt_finishes_despite_a_sighup() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let path = root.path();
+    let hold = format!(
+        "while [ ! -e \"{}/release\" ]; do sleep 0.02; done",
+        path.display()
+    );
+    let workspace = slow_members(path, &hold);
+    let folder = path.file_name().expect("temp dir name");
+    let mut run = interrupted_updates(path, &workspace, folder.to_string_lossy().into_owned());
+    send("HUP", &run.aw);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    std::fs::write(path.join("release"), "").expect("release");
+
+    assert_eq!(run.aw.wait().expect("wait").code(), Some(130));
+    assert_no_index_lock(&workspace);
+    for name in SLOW {
+        let member = workspace.join(name);
+        assert_eq!(
+            git_in(&member, &["rev-parse", "HEAD"]),
+            git_in(&member, &["rev-parse", "origin/main"]),
+            "{name}"
+        );
+        assert_eq!(git_in(&member, &["status", "--porcelain"]), "", "{name}");
+    }
+}
+
+#[test]
+fn a_second_signal_ends_an_update_without_a_lock_and_the_next_run_advances() {
+    let tag = 40_000_000 + std::process::id();
+    let root = tempfile::tempdir().expect("temp dir");
+    let path = root.path();
+    let workspace = slow_members(path, &format!("sleep {tag}"));
+    let folder = path.file_name().expect("temp dir name");
+    let pattern = format!("{}|sleep {tag}", folder.to_string_lossy());
+    let mut run = interrupted_updates(path, &workspace, pattern);
+
+    let second = std::time::Instant::now();
+    send("TERM", &run.aw);
+
+    assert_eq!(run.aw.wait().expect("wait").code(), Some(130));
+    let waited = second.elapsed();
+    assert!(waited < std::time::Duration::from_secs(3), "{waited:?}");
+    assert_no_index_lock(&workspace);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let found = std::process::Command::new("pgrep")
+        .args(["-f", &run.pattern])
+        .output()
+        .expect("pgrep");
+    assert_eq!(String::from_utf8_lossy(&found.stdout), "");
+
+    std::fs::write(path.join("release"), "").expect("release");
+    let again = fast_forward(&workspace)
+        .output()
+        .expect("run aw fast-forward again");
+    let stdout = String::from_utf8_lossy(&again.stdout);
+    assert!(stdout.contains("4 advanced"), "{stdout}");
+}
