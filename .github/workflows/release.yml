@@ -149,7 +149,7 @@ jobs:
           archive="aw-${TARGET}.tar.gz"
           cp "target/${TARGET}/release/aw" "${stage}/aw"
           cp LICENSE-MIT LICENSE-APACHE README.md "${stage}/"
-          tar -czf "${archive}" -C "${stage}" .
+          tar -czf "${archive}" -C "${stage}" aw LICENSE-MIT LICENSE-APACHE README.md
           mkdir -p dist
           mv "${archive}" "dist/${archive}"
           # The runner can execute only the x86_64 Linux binaries.

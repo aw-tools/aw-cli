@@ -14,8 +14,8 @@ Each archive is named `aw-<target>.tar.gz` and holds the binary, both licence
 files and the README. The name carries no version, so the README's install
 snippet points at `releases/latest/download/` and never goes stale.
 
-The build fails unless `aw` is executable and, on x86_64 Linux, reports the
-tagged version.
+The build fails on a `./` entry in an archive, and unless `aw` is executable
+and, on x86_64 Linux, reports the tagged version.
 
 ## Prerequisites
 
@@ -198,26 +198,13 @@ aw --version
 
 ## Hotfix path
 
-A hotfix follows the same merge-then-tag flow, with one constraint: the branch
-starts at the tagged commit, not at the head of `main`.
-
-```sh
-git checkout v0.1.0
-git checkout -b fix/critical-thing
-# fix and commit
-git push --set-upstream origin HEAD
-gh pr create --draft --title 'fix: critical thing' --body-file body.md
-# the owner merges to main
-git checkout main && git pull
-just release-prep 0.1.1
-# it rotated the whole block: move unrelated lines back under [Unreleased]
-git commit -am 'chore(release): prepare 0.1.1'
-# pull request, merge and tag from main as usual
-```
+Branch the fix from `main`, or from the tag if that is easier to test, and merge
+it by pull request. After the merge, check out `main`, pull and follow
+[Cutting a release](#cutting-a-release). Keep every changelog line, because
+everything on `main` ships, and pick the version from what the block holds.
 
 Never tag a hotfix branch, so that every released commit is reachable from
-`main`. If the fix conflicts with `main` beyond a clean cherry-pick, cut a minor
-release instead of forcing a hotfix.
+`main`.
 
 ## Prerelease promotion
 
@@ -332,7 +319,7 @@ gh release edit v0.1.0 --prerelease
 $EDITOR notice.md
 gh release edit v0.1.0 --notes-file notice.md
 
-# 3. Cut the fix at the next patch version, following the steps above.
+# 3. Release the fix as under "Hotfix path".
 ```
 
 The install instructions point at `latest` and need no change. Homebrew serves
