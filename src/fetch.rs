@@ -7,7 +7,7 @@
 use crate::git::{self, FetchOutcome};
 use crate::reporting;
 use anyhow::Result;
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -143,6 +143,16 @@ pub fn join_after<T>(
     result.ok()
 }
 
+/// Print a line to stdout. A reader that has gone ends the run, once any update
+/// has finished, with the status a shell gives a program ended by a closed pipe.
+pub fn print_line(line: &str) {
+    match writeln!(std::io::stdout(), "{line}") {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => git::exit_after_updates(141),
+        Err(error) => panic!("failed printing to stdout: {error}"),
+    }
+}
+
 /// Take a lock, recovering a poisoned one rather than panicking: a panic on one
 /// fetch thread must not turn the whole run into a cascade of secondary panics
 /// on every sibling that touches the same state.
@@ -201,7 +211,7 @@ impl Progress {
     /// Print a result line to stdout without leaving the indicator broken.
     fn emit(&mut self, line: &str) {
         self.erase();
-        println!("{line}");
+        print_line(line);
         self.draw();
     }
 

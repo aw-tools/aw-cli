@@ -22,7 +22,7 @@ const WORKSPACE_LABEL: &str = "workspace";
 /// check for newer releases beside them.
 pub fn run(root: &Path, concurrency: Option<usize>) -> Result<bool> {
     let manifest = Manifest::load(root)?;
-    println!("{}", reporting::sync_workspace(&manifest.workspace.name));
+    fetch::print_line(&reporting::sync_workspace(&manifest.workspace.name));
 
     let concurrency = fetch::resolve_concurrency(
         concurrency,
@@ -46,44 +46,39 @@ pub fn run(root: &Path, concurrency: Option<usize>) -> Result<bool> {
 
     let resolution = skills::resolve(root, &manifest)?;
     for (harness, changed) in skills::link(root, &resolution)? {
-        println!("{}", reporting::sync_skills(harness, changed));
+        fetch::print_line(&reporting::sync_skills(harness, changed));
     }
     for skill in &resolution.linked {
-        println!(
-            "{}",
-            reporting::sync_skill(&skill.name, skill.origin.label())
-        );
+        fetch::print_line(&reporting::sync_skill(&skill.name, skill.origin.label()));
     }
     for (loser, winner) in &resolution.shadowed {
         let path = loser.target.strip_prefix(root).unwrap_or(&loser.target);
-        println!(
-            "{}",
-            reporting::sync_shadowed(&loser.name, &path.display().to_string(), winner.label())
-        );
+        fetch::print_line(&reporting::sync_shadowed(
+            &loser.name,
+            &path.display().to_string(),
+            winner.label(),
+        ));
     }
     for missing in &resolution.missing_dirs {
-        println!(
-            "{}",
-            reporting::sync_missing_skill_dir(&missing.repo, &missing.dir)
-        );
+        fetch::print_line(&reporting::sync_missing_skill_dir(
+            &missing.repo,
+            &missing.dir,
+        ));
     }
     for unmatched in &resolution.unmatched_only {
-        println!(
-            "{}",
-            reporting::sync_unmatched_only(&unmatched.repo, &unmatched.entry)
-        );
+        fetch::print_line(&reporting::sync_unmatched_only(
+            &unmatched.repo,
+            &unmatched.entry,
+        ));
     }
 
-    println!(
-        "{}",
-        reporting::sync_verify(
-            tally.present,
-            tally.skipped,
-            tally.failed,
-            resolution.linked.len(),
-            resolution.shadowed.len()
-        )
-    );
+    fetch::print_line(&reporting::sync_verify(
+        tally.present,
+        tally.skipped,
+        tally.failed,
+        resolution.linked.len(),
+        resolution.shadowed.len(),
+    ));
     Ok(tally.failed == 0 && !tally.layer_failed)
 }
 
@@ -94,7 +89,8 @@ impl Drop for PrintOnDrop {
     fn drop(&mut self) {
         let mut stdout = std::io::stdout();
         for line in &self.0 {
-            // `println!` panics on a closed pipe, which aborts during unwinding.
+            // On a closed pipe `println!` panics and `print_line` exits: either
+            // loses the error that is ending the run.
             let _ = writeln!(stdout, "{line}");
         }
     }

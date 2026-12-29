@@ -23,6 +23,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--exit-code` fails on them (#97)
 - Ctrl-C or closing the terminal no longer leaves a lock or a running `git`
   behind, and lets a running `aw fast-forward` update finish (#98)
+- `aw doctor`, `aw sync` and `aw fast-forward` end without a crash message when
+  the program reading their output closes early (#99)
 
 ## [0.8.0] - 2026-12-24
 

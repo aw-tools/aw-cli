@@ -12,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -448,10 +449,20 @@ impl Drop for ActiveGroup {
     }
 }
 
+/// Set, under the registry lock, once the reader of `aw`'s output has gone.
+static READER_GONE: AtomicBool = AtomicBool::new(false);
+
 /// Spawn under the registry lock. Outside it, an interrupt can miss the new
-/// child, and on macOS a sibling spawn can inherit its stderr pipe.
+/// child, and on macOS a sibling spawn can inherit its stderr pipe. Once
+/// `READER_GONE` is set, this never returns.
 fn spawn_recorded(command: &mut Command, update: bool) -> io::Result<(Child, ActiveGroup)> {
     let mut groups = active_groups();
+    if READER_GONE.load(Ordering::Relaxed) {
+        drop(groups);
+        loop {
+            std::thread::park();
+        }
+    }
     let child = command.spawn()?;
     let active = ActiveGroup::record(&mut groups, child.id(), update);
     Ok((child, active))
@@ -536,6 +547,30 @@ fn end_recorded_groups_and_exit(code: i32, mut hurried: impl FnMut() -> bool) ->
     }
     end_groups(&updates, || {});
     std::process::exit(code);
+}
+
+/// End every recorded child group except the updates, and exit with `code` once
+/// those have ended, each within its own time limit.
+pub fn exit_after_updates(code: i32) -> ! {
+    {
+        let recorded = active_groups();
+        READER_GONE.store(true, Ordering::Relaxed);
+        let others: Vec<u32> = recorded
+            .iter()
+            .filter(|&&(_, update)| !update)
+            .filter_map(|&(pgid, _)| interrupt_target_from(pgid))
+            .collect();
+        end_groups(&others, || {});
+    }
+    loop {
+        let recorded = active_groups();
+        if !recorded.iter().any(|&(_, update)| update) {
+            std::process::exit(code);
+        }
+        // A signal needs the lock to end the updates.
+        drop(recorded);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn group_exists(leader: u32) -> bool {

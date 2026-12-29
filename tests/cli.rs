@@ -2161,9 +2161,8 @@ fn the_check_ignores_the_repository_variables_of_the_caller() {
 }
 
 #[test]
-fn sync_into_a_closed_pipe_does_not_abort_over_the_update_lines() {
-    use std::io::BufRead as _;
-    use std::os::unix::process::ExitStatusExt as _;
+fn a_failing_sync_into_a_closed_pipe_keeps_its_exit_code_over_the_update_lines() {
+    use std::io::{BufRead as _, Read as _};
     use std::process::Stdio;
     let releases = Releases::new();
     let closed = releases.path("closed");
@@ -2172,6 +2171,9 @@ fn sync_into_a_closed_pipe_does_not_abort_over_the_update_lines() {
         closed.display()
     ));
     releases.record("ssh://git@host.invalid/t.git", &releases.first, "");
+    // A file where the links go fails the step after the check.
+    std::fs::create_dir_all(releases.path("ws/.claude")).expect("fixture dir");
+    std::fs::write(releases.path("ws/.claude/skills"), "").expect("fixture file");
 
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"))
         .arg("sync")
@@ -2183,11 +2185,10 @@ fn sync_into_a_closed_pipe_does_not_abort_over_the_update_lines() {
         .env("GIT_SSH_COMMAND", releases.path("ssh"))
         .env("GIT_SSH_VARIANT", "ssh")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("run aw sync");
-    // The heading and the layer's fetch line: the next line comes after the
-    // check.
+    // The heading and the layer's fetch line: the update lines come next.
     let mut reader = std::io::BufReader::new(child.stdout.take().expect("stdout is piped"));
     for _ in 0..2 {
         reader.read_line(&mut String::new()).expect("line");
@@ -2195,8 +2196,12 @@ fn sync_into_a_closed_pipe_does_not_abort_over_the_update_lines() {
     drop(reader);
     std::fs::write(closed, "").expect("let the check end");
 
+    let mut errors = String::new();
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    stderr.read_to_string(&mut errors).expect("read");
     let status = child.wait().expect("wait for aw sync");
-    assert_eq!(status.signal(), None, "{status:?}");
+    assert_eq!(status.code(), Some(1), "{errors}");
+    assert!(errors.starts_with("aw: creating "), "{errors}");
 }
 
 #[test]
@@ -2741,9 +2746,13 @@ impl Probes {
     }
 
     fn command(&self) -> std::process::Command {
+        self.verb("doctor")
+    }
+
+    fn verb(&self, verb: &str) -> std::process::Command {
         let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"));
         command
-            .arg("doctor")
+            .arg(verb)
             .arg(self.root.path().join("ws"))
             .env("AW_NO_UPDATE_CHECK", "1")
             .env_remove("GIT_ALLOW_PROTOCOL")
@@ -3152,4 +3161,219 @@ fn a_second_signal_ends_an_update_without_a_lock_and_the_next_run_advances() {
         .expect("run aw fast-forward again");
     let stdout = String::from_utf8_lossy(&again.stdout);
     assert!(stdout.contains("4 advanced"), "{stdout}");
+}
+
+// --- a reader that closes early ---------------------------------------------
+
+const STOPPING_VERBS: [&str; 3] = ["doctor", "sync", "fast-forward"];
+
+#[test]
+fn a_reader_that_closes_while_remotes_are_asked_ends_the_run_with_141() {
+    use std::io::Read as _;
+    let tag = 60_000_000 + std::process::id();
+    for verb in STOPPING_VERBS {
+        // `a` answers once released, the others never.
+        let probes = Probes::new(
+            &SLOW,
+            "",
+            &format!(
+                "touch \"$root/up.$name\"\n\
+                 if [ $name = a ]; then\n\
+                   while [ ! -e \"$root/release\" ]; do sleep 0.02; done\n\
+                 else\n\
+                   sleep {tag}\n\
+                 fi\n\
+                 exit 255"
+            ),
+        );
+        let workspace = probes.root.path().join("ws");
+        for name in SLOW {
+            git_in(&workspace, &["init", "--quiet", name]);
+            let url = format!("ssh://git@host.invalid/{name}");
+            git_in(&workspace.join(name), &["remote", "add", "origin", &url]);
+        }
+        let aw = probes
+            .verb(verb)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run aw");
+        let folder = probes.root.path().file_name().expect("temp dir name");
+        let mut run = Interrupted {
+            aw,
+            pattern: format!("{}/ssh|sleep {tag}", folder.to_string_lossy()),
+        };
+        await_members(&mut run.aw, probes.root.path());
+
+        drop(run.aw.stdout.take());
+        let released = std::time::Instant::now();
+        std::fs::write(probes.root.path().join("release"), "").expect("release");
+
+        let status = run.aw.wait().expect("wait");
+        let waited = released.elapsed();
+        assert_eq!(status.code(), Some(141), "{verb}: {status:?}");
+        // Less than any of the silent remotes' time limits.
+        assert!(
+            waited < std::time::Duration::from_secs(5),
+            "{verb}: {waited:?}"
+        );
+        let mut errors = String::new();
+        let mut stderr = run.aw.stderr.take().expect("piped stderr");
+        stderr.read_to_string(&mut errors).expect("read");
+        assert_eq!(errors, "", "{verb}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let found = std::process::Command::new("pgrep")
+            .args(["-f", &run.pattern])
+            .output()
+            .expect("pgrep");
+        assert_eq!(String::from_utf8_lossy(&found.stdout), "", "{verb}");
+    }
+}
+
+/// Close the reader of `aw fast-forward` while `b` and `c` are updating and `d`
+/// is still fetching, and wait until `aw` has ended that fetch.
+fn closed_reader_during_updates(root: &Path, workspace: &Path, pattern: String) -> Interrupted {
+    let at = root.display();
+    // `a` is up to date and reports once the reader has closed.
+    let a = workspace.join("a");
+    let reset = ["reset", "--quiet", "--hard", "origin/main"];
+    git_in(
+        &a,
+        &[&["-c", "filter.slow.smudge=cat"], &reset[..]].concat(),
+    );
+    let upload = format!(
+        "touch \"{at}/up.a\"; while [ ! -e \"{at}/closed\" ]; do sleep 0.02; done; git-upload-pack"
+    );
+    git_in(&a, &["config", "remote.origin.uploadpack", &upload]);
+    // `d` is still fetching then, and says when `aw` ends it.
+    let upload = format!(
+        "trap 'touch \"{at}/noticed\"; exit 1' TERM; touch \"{at}/up.d\"; \
+         while :; do sleep 0.02; done; git-upload-pack"
+    );
+    let d = workspace.join("d");
+    git_in(&d, &["config", "remote.origin.uploadpack", &upload]);
+    let aw = fast_forward(workspace)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run aw fast-forward");
+    let mut run = Interrupted { aw, pattern };
+    await_members(&mut run.aw, root);
+
+    drop(run.aw.stdout.take());
+    std::fs::write(root.join("closed"), "").expect("closed");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !root.join("noticed").exists() {
+        assert!(std::time::Instant::now() < deadline, "the fetch was left");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let ended = run.aw.try_wait().expect("try_wait");
+    assert_eq!(ended, None, "aw did not wait for the updates");
+    run
+}
+
+#[test]
+fn an_update_running_when_the_reader_closes_finishes() {
+    use std::io::Read as _;
+    let root = tempfile::tempdir().expect("temp dir");
+    let path = root.path();
+    let workspace = slow_members(
+        path,
+        &format!(
+            "while [ ! -e \"{}/release\" ]; do sleep 0.02; done",
+            path.display()
+        ),
+    );
+    // `b` also receives a file that git writes before the slow one.
+    let b = workspace.join("b");
+    let skip = ["-c", "filter.slow.smudge=cat"];
+    git_in(
+        &b,
+        &[&skip[..], &["reset", "--quiet", "--hard", "origin/main"]].concat(),
+    );
+    std::fs::write(b.join("new"), "x\n").expect("new file");
+    git_in(&b, &["add", "new"]);
+    git_in(&b, &["commit", "--quiet", "-m", "3"]);
+    git_in(&b, &["push", "--quiet"]);
+    git_in(&b, &["reset", "--quiet", "--hard", "HEAD~2"]);
+    let behind = git_in(&workspace.join("d"), &["rev-parse", "HEAD"]);
+    let folder = path.file_name().expect("temp dir name");
+    let pattern = folder.to_string_lossy().into_owned();
+    let mut run = closed_reader_during_updates(path, &workspace, pattern);
+    // Longer than an interrupt allows an update.
+    std::thread::sleep(std::time::Duration::from_millis(5500));
+    let ended = run.aw.try_wait().expect("try_wait");
+    assert_eq!(ended, None, "aw gave up on the updates");
+    std::fs::write(path.join("release"), "").expect("release");
+
+    assert_eq!(run.aw.wait().expect("wait").code(), Some(141));
+    let mut errors = String::new();
+    let mut stderr = run.aw.stderr.take().expect("piped stderr");
+    stderr.read_to_string(&mut errors).expect("read");
+    assert_eq!(errors, "");
+    assert_no_index_lock(&workspace);
+    for name in ["b", "c"] {
+        let member = workspace.join(name);
+        assert_eq!(git_in(&member, &["status", "--porcelain"]), "", "{name}");
+        assert_eq!(
+            git_in(&member, &["rev-parse", "HEAD"]),
+            git_in(&member, &["rev-parse", "origin/main"]),
+            "{name}"
+        );
+    }
+    let d = workspace.join("d");
+    assert_eq!(git_in(&d, &["rev-parse", "HEAD"]), behind, "d");
+}
+
+#[test]
+fn a_second_signal_after_the_reader_closed_ends_the_updates() {
+    let tag = 70_000_000 + std::process::id();
+    let root = tempfile::tempdir().expect("temp dir");
+    let path = root.path();
+    let workspace = slow_members(path, &format!("sleep {tag}"));
+    let folder = path.file_name().expect("temp dir name");
+    let pattern = format!("{}|sleep {tag}", folder.to_string_lossy());
+    let mut run = closed_reader_during_updates(path, &workspace, pattern);
+    send("INT", &run.aw);
+    // Two of one signal merge if the second arrives before the first is taken.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let ended = run.aw.try_wait().expect("try_wait");
+    assert_eq!(ended, None, "aw did not wait for the updates");
+
+    let second = std::time::Instant::now();
+    send("INT", &run.aw);
+
+    assert_eq!(run.aw.wait().expect("wait").code(), Some(130));
+    let waited = second.elapsed();
+    assert!(waited < std::time::Duration::from_secs(3), "{waited:?}");
+    assert_no_index_lock(&workspace);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let found = std::process::Command::new("pgrep")
+        .args(["-f", &run.pattern])
+        .output()
+        .expect("pgrep");
+    assert_eq!(String::from_utf8_lossy(&found.stdout), "");
+}
+
+#[test]
+fn output_closed_from_the_start_ends_the_run_with_141() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    let root = tempfile::tempdir().expect("temp dir");
+    write_manifest(root.path(), "w", "");
+    for verb in STOPPING_VERBS {
+        let (writer, reader) = UnixStream::pair().expect("socket pair");
+        drop(reader);
+        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"))
+            .arg(verb)
+            .arg(root.path())
+            .env("AW_NO_UPDATE_CHECK", "1")
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run aw");
+        assert_eq!(output.status.code(), Some(141), "{verb}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{verb}");
+    }
 }
