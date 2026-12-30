@@ -516,10 +516,7 @@ fn is_supported(url: &str) -> bool {
             }
         }
     });
-    !names_helper
-        && url.trim() == url
-        && well_formed
-        && template::reject_http_credentials(url).is_ok()
+    !names_helper && url.trim() == url && well_formed && template::reject_credentials(url).is_ok()
 }
 
 /// A host name, or an IPv6 address in square brackets with or without a zone.

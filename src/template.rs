@@ -64,7 +64,7 @@ impl Source {
     pub fn parse(spec: Option<&str>) -> Result<Self> {
         let spec = spec.unwrap_or(DEFAULT_URL);
         anyhow::ensure!(!spec.trim().is_empty(), "template source is empty");
-        reject_http_credentials(spec)?;
+        reject_credentials(spec)?;
 
         if Path::new(spec).exists() {
             return Ok(Self {
@@ -138,7 +138,22 @@ fn absolute(path: &str) -> Result<String> {
         .map_err(|path| anyhow::anyhow!("template path {} is not UTF-8", path.to_string_lossy()))
 }
 
-pub fn reject_http_credentials(spec: &str) -> Result<()> {
+pub fn reject_credentials(spec: &str) -> Result<()> {
+    reject_http_credentials(spec)?;
+    let authority = spec
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next());
+    anyhow::ensure!(
+        authority
+            .and_then(|authority| authority.rsplit_once('@'))
+            .is_none_or(|(userinfo, _)| !userinfo.contains(':')),
+        "template addresses must not contain a password; \
+         use an SSH key or a Git credential helper instead"
+    );
+    Ok(())
+}
+
+fn reject_http_credentials(spec: &str) -> Result<()> {
     let mut address = spec;
     while let Some((helper, rest)) = address.split_once("::") {
         if !is_http(helper) {
@@ -881,9 +896,49 @@ mod tests {
         for source in [
             "http::http://host/x",
             "http::host/x",
-            "hg::http://u:p@host/x",
             "https://host/x@v1",
             "http::http://host/a@b/c",
+        ] {
+            assert!(Source::parse(Some(source)).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_password_in_any_url() {
+        for source in [
+            "ssh://nobody:not-a-password@host.invalid/x",
+            "SSH://nobody:not-a-password@host.invalid:22/x@v1",
+            "ssh://:not-a-password@[::1]:22/x",
+            "ssh://nobody:not@a?pass#word@host.invalid/x",
+            "ftp://nobody:not-a-password@host.invalid/x",
+            "file://nobody:not-a-password@host.invalid/x",
+            "git://nobody:not-a-password@host.invalid/x",
+            "foo://nobody:not-a-password@host.invalid/x",
+            "ftp::ftp://nobody:not-a-password@host.invalid/x",
+            "hg::http://nobody:not-a-password@host.invalid/x",
+            "  http://nobody:not-a-password@host.invalid/x",
+        ] {
+            let error = Source::parse(Some(source)).expect_err("a password is rejected");
+            assert_eq!(
+                error.to_string(),
+                "template addresses must not contain a password; \
+                 use an SSH key or a Git credential helper instead",
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_addresses_without_a_password() {
+        for source in [
+            "ssh://git@host.invalid/x",
+            "ssh://git@host.invalid:22/x",
+            "ssh://host.invalid:22/a:b@c/x",
+            "ssh://git@[::1]:22/x@v1.0.0",
+            "git@host.invalid:org/x@v1.0.0",
+            "file:///path/with:colon@v1.0.0",
+            "/nowhere/a:b@c/x",
+            "./nowhere:b@v1.0.0",
         ] {
             assert!(Source::parse(Some(source)).is_ok(), "{source}");
         }

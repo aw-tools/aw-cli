@@ -1,14 +1,15 @@
 # aw
 
-Provision and report on reproducible multi-repository agentic workspaces.
+Provision multi-repo workspaces that keep the agents' record in git.
 
-A workspace is a git repository that tracks only its own thin layer: a manifest,
-agent instructions and working context. The repositories you work on are cloned
-inside it and stay separate, because the workspace ignores everything it does
-not own. Clone the workspace on any machine, run one command, and the whole set
-reassembles.
+The record is everything an AI agent knew that code does not hold: what was
+being done, why, what was decided and what comes next. A workspace is a git
+repository that tracks only its own thin layer: a manifest, agent instructions
+and that record. The repositories you work on are cloned inside it and stay
+separate, because the workspace ignores everything it does not own. Clone the
+workspace on any machine, run one command, and the whole set reassembles.
 
-`aw` is the command line tool that does the provisioning and the reporting.
+`aw` manages workspaces from the command line.
 [The guide](https://github.com/aw-tools/agentic-workspace/blob/main/guide/01-what-this-is.md)
 explains the whole toolkit for people.
 [The contract](https://github.com/aw-tools/agentic-workspace/blob/main/SPEC.md)
@@ -38,11 +39,9 @@ tar xzf "aw-$target.tar.gz"
 install -m 755 aw ~/.local/bin/aw
 ```
 
-Other targets: `x86_64-unknown-linux-musl`, `aarch64-apple-darwin` and
-`x86_64-apple-darwin`. On macOS, use
+Other targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (Arm
+Linux), `aarch64-apple-darwin` and `x86_64-apple-darwin`. On macOS, use
 `shasum -a 256 -c SHA256SUMS --ignore-missing`.
-
-Arm Linux: `aarch64-unknown-linux-musl` (from 0.5.0).
 
 To uninstall, delete the binary: `aw` writes nothing outside the workspaces you
 create.
