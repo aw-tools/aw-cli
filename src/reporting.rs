@@ -3,6 +3,8 @@
 //! Command bodies keep control flow and print each line at the point where its
 //! values become available. This module owns only the text and its layout.
 
+use crate::pruning::Reason;
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::path::Path;
 
@@ -245,6 +247,30 @@ pub fn sync_unmatched_only(repo: &str, entry: &str) -> String {
     skill_unmatched_only(repo, entry)
 }
 
+pub fn kept_skill_link(repo: &str, name: &str, reason: &Reason) -> String {
+    let (why, advice) = kept_because(reason);
+    format!("skills    {repo} kept link {name}: {why}; {advice}")
+}
+
+pub fn kept_agent_link(repo: &str, name: &str, reason: &Reason) -> String {
+    let (why, advice) = kept_because(reason);
+    format!("agents    {repo} kept link {name}: {why}; {advice}")
+}
+
+/// Why a link was kept, and the way out.
+fn kept_because(reason: &Reason) -> (&'static str, String) {
+    match reason {
+        Reason::Behind => ("the checkout is behind", "run `aw fast-forward`".to_owned()),
+        // No command: `aw fast-forward` skips such a checkout.
+        Reason::OtherBranch(branch) => ("this checkout lacks it", format!("{branch} has it")),
+        Reason::NoCheckout => ("no checkout", "run `aw bootstrap`".to_owned()),
+        Reason::Unknown => (
+            "cannot tell whether it was deleted",
+            "fetch the member, or delete the link by hand".to_owned(),
+        ),
+    }
+}
+
 /// Report a skill that lost a first-appearance collision. The winning name was
 /// already sourced from `winner`; this one at `path` is ignored.
 fn skill_shadowed(name: &str, path: &str, winner: &str) -> String {
@@ -416,15 +442,15 @@ pub fn fast_forward_verify(
 pub struct DoctorCheck {
     label: &'static str,
     detail: String,
-    remedy: &'static str,
+    remedy: Cow<'static, str>,
 }
 
 impl DoctorCheck {
-    const fn new(label: &'static str, detail: String, remedy: &'static str) -> Self {
+    fn new(label: &'static str, detail: String, remedy: impl Into<Cow<'static, str>>) -> Self {
         Self {
             label,
             detail,
-            remedy,
+            remedy: remedy.into(),
         }
     }
 }
@@ -561,6 +587,15 @@ pub fn doctor_skill_links(dangling: usize) -> DoctorCheck {
         "skill links",
         format!("{dangling} dangling"),
         "run `aw bootstrap` to re-link, or remove the stale entry",
+    )
+}
+
+pub fn doctor_kept_link(repo: &str, name: &str, reason: &Reason) -> DoctorCheck {
+    let (why, advice) = kept_because(reason);
+    DoctorCheck::new(
+        "skill link",
+        format!("{repo} kept link {name}: {why}"),
+        advice,
     )
 }
 

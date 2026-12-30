@@ -207,7 +207,7 @@ pub fn clone_reflog_timestamp(dir: &Path) -> Result<Option<u64>> {
     Ok(None)
 }
 
-fn ref_exists(dir: &Path, reference: &str) -> Result<bool> {
+pub fn ref_exists(dir: &Path, reference: &str) -> Result<bool> {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -988,6 +988,76 @@ fn symbolic_ref(dir: &Path, name: &str, prefix: &str) -> Result<Option<String>> 
         .trim()
         .strip_prefix(prefix)
         .map(str::to_owned))
+}
+
+/// Whether the commit `reference` names holds `path`, taken literally.
+pub fn tree_has(dir: &Path, reference: &str, path: &str) -> Result<bool> {
+    run_offline(dir, &["ls-tree", "-z", reference, "--", path]).map(|out| !out.is_empty())
+}
+
+/// How many commits `to` has that `from` does not.
+pub fn commits_between(dir: &Path, from: &str, to: &str) -> Result<u64> {
+    let out = run_offline(dir, &["rev-list", "--count", &format!("{from}..{to}")])?;
+    parse_count(Some(out.trim()), "commit", dir)
+}
+
+/// Whether any commit reachable from `revisions` touches `path`, taken
+/// literally.
+pub fn history_has(dir: &Path, revisions: &[&str], path: &str) -> Result<bool> {
+    // `--full-history`, or a path added and dropped inside a merged branch is
+    // simplified away.
+    let mut args = vec![
+        "log",
+        "--no-show-signature",
+        "--full-history",
+        "-1",
+        "--format=%H",
+    ];
+    args.extend_from_slice(revisions);
+    args.extend(["--", path]);
+    run_offline(dir, &args).map(|out| !out.is_empty())
+}
+
+/// The full ref of a branch, local or remote, that reaches the newest commit
+/// adding or changing `path`. Its tip need not hold the path.
+pub fn branch_adding(dir: &Path, path: &str) -> Result<Option<String>> {
+    // `--glob`, not `--branches`, which makes `%S` print short names.
+    let args = [
+        "log",
+        "--no-show-signature",
+        "--glob=refs/heads",
+        "--glob=refs/remotes",
+        "--full-history",
+        "--diff-filter=d",
+        "-1",
+        "--format=%S",
+        "--",
+        path,
+    ];
+    let out = run_offline(dir, &args)?;
+    let branch = out.trim_end_matches('\n');
+    Ok((!branch.is_empty()).then(|| branch.to_owned()))
+}
+
+/// Run a command that reads only what the repository already holds: paths are
+/// not patterns, and a partial clone fails instead of fetching.
+fn run_offline(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .arg("--literal-pathspecs")
+        .args(args)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .with_context(|| format!("running `git {}`", args.join(" ")))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`git {}` failed in {}: {}",
+        args.join(" "),
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Create `refs/remotes/origin/HEAD` from the branch origin reports as its

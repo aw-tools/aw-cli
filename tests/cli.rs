@@ -3522,3 +3522,555 @@ fn adopt_with_its_output_closed_leaves_no_lock() {
 
     assert!(!root.path().join(".aw-adopt.lock").exists());
 }
+
+// --- links into a member ----------------------------------------------------
+
+/// A workspace whose layer has committed links into one member, with a
+/// publisher checkout to move the member's remote and a `garden` that clones
+/// nothing and succeeds.
+struct Linked {
+    temp: tempfile::TempDir,
+}
+
+const SKILLS: &str = "skills = { only = [\"alpha\", \"beta\"] }\n";
+const AGENTS: &str = "agents = { only = [\"helper\"] }\n";
+
+impl Linked {
+    fn new() -> Self {
+        let fixture = Self::unlinked();
+        fixture.link_and_commit();
+        fixture
+    }
+
+    /// `alpha` came first; `beta` and the agent definition `helper` in a later
+    /// commit, which the member checkout has pulled.
+    fn unlinked() -> Self {
+        let fixture = Self {
+            temp: tempfile::tempdir().expect("temp dir"),
+        };
+        let base = fixture.temp.path();
+        let remote = fixture.path("member.git");
+        let remote = remote.to_str().expect("utf-8 path");
+        git_in(
+            base,
+            &["init", "--quiet", "--bare", "--initial-branch=main", remote],
+        );
+        git_in(base, &["clone", "--quiet", remote, "publisher"]);
+        fixture.publish_skill("alpha");
+
+        std::fs::create_dir(fixture.ws()).expect("workspace dir");
+        git_init(&fixture.ws());
+        std::fs::write(fixture.ws().join(".gitignore"), "/member/\n/.aw/\n").expect("gitignore");
+        fixture.write_member(&format!("{SKILLS}{AGENTS}"));
+        git_in(&fixture.ws(), &["clone", "--quiet", remote, "member"]);
+
+        seed_skill(&fixture.path("publisher"), ".claude/skills/beta");
+        fixture.write_in("publisher", ".claude/agents/helper.md", "helper\n");
+        fixture.publish("beta and helper");
+        git_in(&fixture.member(), &["pull", "--quiet", "--ff-only"]);
+
+        std::fs::create_dir(fixture.path("shim")).expect("shim dir");
+        // Written by a child, so that no parallel test holds it open for
+        // writing when it is run.
+        let ok = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\necho garden 2.8.0\\n' >garden && chmod +x garden",
+            ])
+            .current_dir(fixture.path("shim"))
+            .status()
+            .expect("write the garden stand-in")
+            .success();
+        assert!(ok, "garden stand-in");
+        fixture
+    }
+
+    fn path(&self, relative: &str) -> std::path::PathBuf {
+        self.temp.path().join(relative)
+    }
+
+    fn ws(&self) -> std::path::PathBuf {
+        self.path("ws")
+    }
+
+    fn member(&self) -> std::path::PathBuf {
+        self.path("ws/member")
+    }
+
+    fn write_in(&self, checkout: &str, file: &str, text: &str) {
+        let path = self.path(checkout).join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("parent dir");
+        std::fs::write(path, text).expect("write file");
+    }
+
+    fn write_member(&self, opt_ins: &str) {
+        let remote = self.path("member.git");
+        write_manifest(
+            &self.ws(),
+            "w",
+            &format!(
+                "\n[[repo]]\npath = \"member\"\nurl = \"{}\"\n{opt_ins}",
+                remote.display()
+            ),
+        );
+    }
+
+    fn publish(&self, message: &str) {
+        let publisher = self.path("publisher");
+        git_in(&publisher, &["add", "-A"]);
+        git_in(&publisher, &["commit", "--quiet", "-m", message]);
+        git_in(&publisher, &["push", "--quiet", "origin", "HEAD"]);
+    }
+
+    fn publish_skill(&self, name: &str) {
+        seed_skill(&self.path("publisher"), &format!(".claude/skills/{name}"));
+        self.publish(name);
+    }
+
+    fn link_and_commit(&self) {
+        self.run("bootstrap", 0);
+        git_in(&self.ws(), &["add", "-A"]);
+        git_in(&self.ws(), &["commit", "--quiet", "-m", "links"]);
+        assert_eq!(self.changes(), "", "the fixture starts clean");
+    }
+
+    /// Run a verb, check its exit code and return what it printed.
+    fn run(&self, verb: &str, code: i32) -> String {
+        let path = std::env::var("PATH").expect("PATH");
+        let output = aw()
+            .arg(verb)
+            .arg(self.ws())
+            .env("PATH", format!("{}:{path}", self.path("shim").display()))
+            .assert()
+            .code(code)
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(output).expect("utf-8 output")
+    }
+
+    fn changes(&self) -> String {
+        git_in(&self.ws(), &["status", "--short"])
+    }
+
+    fn fall_behind(&self) {
+        git_in(&self.member(), &["reset", "--quiet", "--hard", "HEAD~1"]);
+    }
+
+    /// Delete `beta` and `helper` in `checkout` and commit.
+    fn delete_sources(&self, checkout: &str) {
+        let dir = self.path(checkout);
+        git_in(
+            &dir,
+            &[
+                "rm",
+                "--quiet",
+                "-r",
+                ".claude/skills/beta",
+                ".claude/agents/helper.md",
+            ],
+        );
+        git_in(&dir, &["commit", "--quiet", "-m", "drop"]);
+    }
+
+    fn has_link(&self, link: &str) -> bool {
+        self.ws().join(link).is_symlink()
+    }
+
+    /// `sync` takes `beta`'s links and `bootstrap` also `helper`'s.
+    fn assert_sources_pruned(&self) {
+        self.run("sync", 0);
+        assert!(!self.has_link(".claude/skills/beta"));
+        assert!(!self.has_link(".agents/skills/beta"));
+        assert!(self.has_link(".claude/agents/helper.md"));
+        self.run("bootstrap", 0);
+        assert!(!self.has_link(".claude/agents/helper.md"));
+        assert!(self.has_link(".claude/skills/alpha"));
+    }
+}
+
+/// The lines naming `name`, apart from the listing of linked entries.
+fn lines_naming<'a>(output: &'a str, name: &str) -> Vec<&'a str> {
+    output
+        .lines()
+        .filter(|line| line.contains(name))
+        .filter(|line| !line.starts_with("skill ") && !line.starts_with("agent "))
+        .collect()
+}
+
+#[test]
+fn links_are_pruned_after_a_deletion_upstream() {
+    let fixture = Linked::new();
+    fixture.delete_sources("publisher");
+    git_in(&fixture.path("publisher"), &["push", "--quiet"]);
+    git_in(&fixture.member(), &["pull", "--quiet", "--ff-only"]);
+
+    fixture.assert_sources_pruned();
+}
+
+#[test]
+fn links_are_pruned_after_a_deletion_that_is_not_pushed() {
+    let fixture = Linked::new();
+    fixture.delete_sources("ws/member");
+
+    fixture.assert_sources_pruned();
+}
+
+#[test]
+fn links_are_pruned_after_a_deletion_inside_a_merged_branch() {
+    let fixture = Linked::new();
+    let publisher = fixture.path("publisher");
+    git_in(&publisher, &["checkout", "--quiet", "-b", "side"]);
+    fixture.delete_sources("publisher");
+    git_in(&publisher, &["checkout", "--quiet", "main"]);
+    git_in(
+        &publisher,
+        &["merge", "--quiet", "--no-ff", "-m", "merge", "side"],
+    );
+    git_in(&publisher, &["push", "--quiet"]);
+    git_in(&fixture.member(), &["pull", "--quiet", "--ff-only"]);
+
+    fixture.assert_sources_pruned();
+}
+
+#[test]
+fn links_the_manifest_no_longer_asks_for_are_pruned_from_a_member_that_is_behind() {
+    for (skills, agents) in [
+        (
+            "skills = { only = [\"alpha\"] }\n",
+            "agents = { only = [\"other\"] }\n",
+        ),
+        ("", ""),
+    ] {
+        let fixture = Linked::new();
+        fixture.fall_behind();
+        fixture.write_member(&format!("{skills}{agents}"));
+
+        fixture.run("sync", 0);
+        assert!(!fixture.has_link(".claude/skills/beta"), "{skills}");
+        assert!(!fixture.has_link(".agents/skills/beta"), "{skills}");
+        fixture.run("bootstrap", 0);
+        assert!(!fixture.has_link(".claude/agents/helper.md"), "{agents}");
+    }
+}
+
+#[test]
+fn a_link_kept_for_a_member_that_is_behind_is_named_once() {
+    let fixture = Linked::new();
+    fixture.fall_behind();
+
+    for verb in ["sync", "bootstrap"] {
+        let output = fixture.run(verb, 0);
+        assert_eq!(
+            lines_naming(&output, "beta"),
+            ["skills    member kept link beta: the checkout is behind; run `aw fast-forward`"],
+            "{output}"
+        );
+        assert!(!output.contains("matched no"), "{output}");
+    }
+    let output = fixture.run("bootstrap", 0);
+    assert_eq!(
+        lines_naming(&output, "helper"),
+        ["agents    member kept link helper: the checkout is behind; run `aw fast-forward`"],
+        "{output}"
+    );
+}
+
+#[test]
+fn a_link_kept_on_a_feature_branch_names_the_branch_that_has_its_source() {
+    let fixture = Linked::new();
+    git_in(
+        &fixture.member(),
+        &[
+            "checkout",
+            "--quiet",
+            "--no-track",
+            "-b",
+            "feature",
+            "HEAD~1",
+        ],
+    );
+
+    let output = fixture.run("sync", 0);
+    assert_eq!(
+        lines_naming(&output, "beta"),
+        ["skills    member kept link beta: this checkout lacks it; origin/main has it"],
+        "{output}"
+    );
+}
+
+#[test]
+fn links_kept_for_a_member_not_on_disk_explain_its_missing_directories() {
+    let fixture = Linked::new();
+    fixture.write_member(
+        "skills = { dirs = [\".claude/skills\"], only = [\"alpha\", \"beta\"] }\n\
+         agents = { dirs = [\".claude/agents\"], only = [\"helper\"] }\n",
+    );
+    std::fs::remove_dir_all(fixture.member()).expect("remove member");
+
+    let output = fixture.run("sync", 0);
+    assert_eq!(
+        lines_naming(&output, "beta"),
+        ["skills    member kept link beta: no checkout; run `aw bootstrap`"],
+        "{output}"
+    );
+    assert!(!output.contains("does not exist"), "{output}");
+    assert!(!output.contains("matched no"), "{output}");
+
+    std::fs::rename(fixture.path("member.git"), fixture.path("gone.git")).expect("move remote");
+    let output = fixture.run("bootstrap", 1);
+    assert_eq!(
+        lines_naming(&output, "helper"),
+        ["agents    member kept link helper: no checkout; run `aw bootstrap`"],
+        "{output}"
+    );
+    assert!(!output.contains("does not exist"), "{output}");
+    assert!(!output.contains("matched no"), "{output}");
+}
+
+#[test]
+fn a_link_to_a_source_never_seen_is_kept_and_a_misspelt_entry_still_reported() {
+    let fixture = Linked::new();
+    fixture.write_member("skills = { only = [\"alpha\", \"never\", \"mispelt\"] }\n");
+    std::os::unix::fs::symlink(
+        "../../member/.claude/skills/never",
+        fixture.ws().join(".claude/skills/never"),
+    )
+    .expect("link");
+
+    let output = fixture.run("sync", 0);
+    assert_eq!(
+        lines_naming(&output, "never"),
+        [
+            "skills    member kept link never: cannot tell whether it was deleted; fetch the \
+             member, or delete the link by hand"
+        ],
+        "{output}"
+    );
+    assert!(
+        output.contains("skills    member `only` entry mispelt matched no skill"),
+        "{output}"
+    );
+    assert!(fixture.has_link(".claude/skills/never"));
+}
+
+#[test]
+fn doctor_names_a_kept_link_and_advises_fast_forward() {
+    let fixture = Linked::new();
+    fixture.fall_behind();
+
+    let output = fixture.run("doctor", 1);
+    assert!(
+        output.contains("member kept link beta: the checkout is behind"),
+        "{output}"
+    );
+    assert!(output.contains("remedy: run `aw fast-forward`"), "{output}");
+    assert!(output.contains(".claude/skills/beta"), "{output}");
+    assert!(!output.contains("aw bootstrap"), "{output}");
+    assert!(!output.contains("`only`"), "{output}");
+}
+
+#[test]
+fn status_reports_a_kept_link_as_dangling_even_with_ignored_files_left() {
+    let fixture = Linked::new();
+    fixture.fall_behind();
+    std::fs::write(fixture.path("ws/member/.git/info/exclude"), "*.log\n").expect("exclude");
+    fixture.write_in("ws/member", ".claude/skills/beta/cache.log", "x\n");
+
+    let data = &skill_links(&fixture.ws())["data"];
+    assert_eq!(
+        data["dangling"]
+            .as_array()
+            .expect("dangling")
+            .iter()
+            .map(|link| link["path"].as_str().expect("path"))
+            .collect::<Vec<_>>(),
+        [".agents/skills/beta", ".claude/skills/beta"]
+    );
+    assert_eq!(data["pending"], serde_json::json!([]));
+}
+
+#[test]
+fn fast_forward_then_sync_resolves_every_kept_link() {
+    let fixture = Linked::new();
+    fixture.fall_behind();
+    fixture.run("sync", 0);
+
+    fixture.run("fast-forward", 0);
+    let output = fixture.run("sync", 0);
+
+    assert_eq!(output.matches(" 0 link(s) changed").count(), 2, "{output}");
+    for link in [
+        ".claude/skills/alpha",
+        ".claude/skills/beta",
+        ".agents/skills/alpha",
+        ".agents/skills/beta",
+        ".claude/agents/helper.md",
+    ] {
+        assert!(fixture.ws().join(link).exists(), "{link}");
+    }
+    assert_eq!(fixture.changes(), "");
+}
+
+#[test]
+fn links_into_a_member_that_is_behind_are_kept() {
+    let fixture = Linked::new();
+    fixture.fall_behind();
+
+    for verb in ["sync", "bootstrap"] {
+        fixture.run(verb, 0);
+        assert_eq!(fixture.changes(), "", "{verb}");
+    }
+}
+
+#[test]
+fn sync_keeps_links_into_a_member_that_is_not_on_disk() {
+    let fixture = Linked::new();
+    std::fs::remove_dir_all(fixture.member()).expect("remove member");
+
+    fixture.run("sync", 0);
+    assert_eq!(fixture.changes(), "");
+}
+
+#[test]
+fn sync_keeps_links_into_a_member_that_is_behind_when_its_fetch_fails() {
+    let fixture = Linked::new();
+    fixture.fall_behind();
+    std::fs::rename(fixture.path("member.git"), fixture.path("gone.git")).expect("move remote");
+
+    let output = fixture.run("sync", 1);
+    assert_eq!(fixture.changes(), "");
+    assert_eq!(
+        lines_naming(&output, "beta"),
+        ["skills    member kept link beta: the checkout is behind; run `aw fast-forward`"],
+        "{output}"
+    );
+    assert!(!output.contains("matched no"), "{output}");
+    assert!(!output.contains("does not exist"), "{output}");
+}
+
+#[test]
+fn sync_keeps_links_into_a_member_on_an_older_feature_branch() {
+    let fixture = Linked::new();
+    git_in(
+        &fixture.member(),
+        &[
+            "checkout",
+            "--quiet",
+            "--no-track",
+            "-b",
+            "feature",
+            "HEAD~1",
+        ],
+    );
+
+    fixture.run("sync", 0);
+    assert_eq!(fixture.changes(), "");
+}
+
+#[test]
+fn sync_keeps_a_link_held_by_the_unmerged_branch_the_member_is_behind_on() {
+    let fixture = Linked::unlinked();
+    fixture.write_member("skills = { only = [\"alpha\", \"beta\", \"gamma\"] }\n");
+    git_in(
+        &fixture.path("publisher"),
+        &["checkout", "--quiet", "-b", "topic"],
+    );
+    fixture.publish_skill("gamma");
+    git_in(&fixture.member(), &["fetch", "--quiet"]);
+    git_in(&fixture.member(), &["checkout", "--quiet", "topic"]);
+    fixture.link_and_commit();
+    fixture.fall_behind();
+
+    let output = fixture.run("sync", 0);
+    assert_eq!(fixture.changes(), "");
+    assert_eq!(
+        lines_naming(&output, "gamma"),
+        ["skills    member kept link gamma: this checkout lacks it; origin/topic has it"],
+        "{output}"
+    );
+    assert!(!output.contains("matched no"), "{output}");
+    assert!(!output.contains("does not exist"), "{output}");
+}
+
+#[test]
+fn sync_keeps_a_link_to_a_skill_only_on_an_unmerged_branch() {
+    let fixture = Linked::unlinked();
+    fixture.write_member("skills = { only = [\"alpha\", \"beta\", \"gamma\"] }\n");
+    git_in(
+        &fixture.path("publisher"),
+        &["checkout", "--quiet", "-b", "topic"],
+    );
+    fixture.publish_skill("gamma");
+    git_in(&fixture.member(), &["fetch", "--quiet"]);
+    git_in(&fixture.member(), &["checkout", "--quiet", "topic"]);
+    fixture.link_and_commit();
+    git_in(&fixture.member(), &["checkout", "--quiet", "main"]);
+    git_in(&fixture.member(), &["branch", "--quiet", "-D", "topic"]);
+
+    let output = fixture.run("sync", 0);
+    assert_eq!(fixture.changes(), "");
+    assert_eq!(
+        lines_naming(&output, "gamma"),
+        ["skills    member kept link gamma: this checkout lacks it; origin/topic has it"],
+        "{output}"
+    );
+}
+
+#[test]
+fn a_link_kept_through_a_symlinked_member_path_explains_its_missing_directory() {
+    let fixture = Linked::unlinked();
+    seed_skill(&fixture.path("publisher"), "extra/skills/gamma");
+    fixture.publish("gamma");
+    git_in(&fixture.member(), &["pull", "--quiet", "--ff-only"]);
+    std::fs::rename(fixture.member(), fixture.path("ws/real-member")).expect("move member");
+    std::os::unix::fs::symlink("real-member", fixture.member()).expect("link member");
+    std::fs::write(
+        fixture.ws().join(".gitignore"),
+        "/member\n/real-member/\n/.aw/\n",
+    )
+    .expect("gitignore");
+    fixture.write_member(
+        "skills = { dirs = [\".claude/skills\", \"extra/skills\"], \
+         only = [\"alpha\", \"beta\", \"gamma\"] }\n",
+    );
+    fixture.link_and_commit();
+    fixture.fall_behind();
+
+    let output = fixture.run("sync", 0);
+    assert_eq!(fixture.changes(), "");
+    assert_eq!(
+        lines_naming(&output, "gamma"),
+        ["skills    member kept link gamma: the checkout is behind; run `aw fast-forward`"],
+        "{output}"
+    );
+    assert!(!output.contains("does not exist"), "{output}");
+}
+
+#[test]
+fn links_into_a_directory_the_manifest_no_longer_lists_are_pruned_while_behind() {
+    let fixture = Linked::new();
+    fixture.write_in("publisher", "notes", "x\n");
+    fixture.publish("notes");
+    git_in(&fixture.member(), &["fetch", "--quiet"]);
+    fixture.write_member(
+        "skills = { dirs = [\"other\"], only = [\"alpha\", \"beta\"] }\n\
+         agents = { dirs = [\"other\"], only = [\"helper\"] }\n",
+    );
+
+    fixture.run("sync", 0);
+    assert!(!fixture.has_link(".claude/skills/beta"));
+    assert!(!fixture.has_link(".agents/skills/beta"));
+    fixture.run("bootstrap", 0);
+    assert!(!fixture.has_link(".claude/agents/helper.md"));
+}
+
+#[test]
+fn bootstrap_keeps_links_into_a_member_it_cannot_clone() {
+    let fixture = Linked::new();
+    std::fs::remove_dir_all(fixture.member()).expect("remove member");
+    std::fs::rename(fixture.path("member.git"), fixture.path("gone.git")).expect("move remote");
+
+    fixture.run("bootstrap", 1);
+    assert_eq!(fixture.changes(), "");
+}
