@@ -10,6 +10,11 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Building `aw` from source needs Rust 1.101 or later (#105)
 
+### Fixed
+
+- `aw sync` and `aw bootstrap` no longer delete links to skills and agent
+  definitions that a member checkout merely lacks (#107)
+
 ## [0.9.0] - 2026-12-30
 
 ### Changed
