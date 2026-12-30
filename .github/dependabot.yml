@@ -33,6 +33,7 @@ updates:
     cooldown:
       default-days: 14
     labels:
+      - dependencies
       - no-changelog
     commit-message:
       prefix: deps
