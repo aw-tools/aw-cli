@@ -1099,55 +1099,28 @@ pub fn probe_remote(url: &str, branch: Option<&str>) -> RemoteProbe {
         .arg(reference)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "true")
-        .process_group(0);
+        .env("GIT_ASKPASS", "true");
 
-    let Ok((mut child, active)) = spawn_recorded(&mut command, false) else {
+    let Ok(result) = run_bounded(&mut command, PROBE_TIMEOUT) else {
         return RemoteProbe::Unreachable("could not run git".to_owned());
     };
-
-    // Poll for exit; kill the child if it outlives the deadline. `ls-remote`
-    // writes only a line or two to stderr, well under the pipe buffer, so
-    // reading it after exit cannot deadlock the child.
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // Reaped: drop the interrupt guard before reading stderr, so a
-                // Ctrl-C cannot forward to this child's now-recyclable pgid.
-                drop(active);
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                let stderr = stderr.trim();
-                // A pinned-branch probe that connects but matches no ref exits
-                // non-zero with empty stderr (`ls-remote --exit-code`): the
-                // remote is fine, the branch just is not there.
-                if let Some(name) = branch {
-                    if !status.success() && stderr.is_empty() {
-                        return RemoteProbe::MissingBranch(name.to_owned());
-                    }
-                }
-                return classify_probe(status.success(), stderr);
-            }
-            Ok(None) if Instant::now() >= deadline => {
-                end_groups(&[child.id()], || {
-                    let _ = child.try_wait();
-                });
-                let _ = child.wait();
-                drop(active);
-                return RemoteProbe::Unreachable(format!(
-                    "no response within {}s",
-                    PROBE_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => return RemoteProbe::Unreachable("could not run git".to_owned()),
+    let Some(output) = result else {
+        return RemoteProbe::Unreachable(format!(
+            "no response within {}s",
+            PROBE_TIMEOUT.as_secs()
+        ));
+    };
+    let stderr = output.stderr.trim();
+    // A pinned-branch probe that connects but matches no ref exits non-zero
+    // with empty stderr (`ls-remote --exit-code`): the remote is fine, the
+    // branch just is not there.
+    if let Some(name) = branch {
+        if !output.status.success() && stderr.is_empty() {
+            return RemoteProbe::MissingBranch(name.to_owned());
         }
     }
+    classify_probe(output.status.success(), stderr)
 }
 
 /// Turn an `ls-remote` outcome into a probe result, separating an
