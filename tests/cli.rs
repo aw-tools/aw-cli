@@ -3434,23 +3434,91 @@ fn a_second_signal_after_the_reader_closed_ends_the_updates() {
 
 #[test]
 fn output_closed_from_the_start_ends_the_run_with_141() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-    use std::process::Stdio;
     let root = tempfile::tempdir().expect("temp dir");
     write_manifest(root.path(), "w", "");
     for verb in STOPPING_VERBS {
-        let (writer, reader) = UnixStream::pair().expect("socket pair");
-        drop(reader);
-        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"))
-            .arg(verb)
-            .arg(root.path())
-            .env("AW_NO_UPDATE_CHECK", "1")
-            .stdout(Stdio::from(OwnedFd::from(writer)))
-            .stderr(Stdio::piped())
-            .output()
-            .expect("run aw");
-        assert_eq!(output.status.code(), Some(141), "{verb}: {output:?}");
-        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{verb}");
+        aw_unread(&[verb], root.path());
     }
+    for args in [&["status"][..], &["status", "--json"], &["bootstrap"]] {
+        aw_unread(args, root.path());
+    }
+}
+
+fn assert_ends_quietly_unread(command: &mut std::process::Command) {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    let (writer, reader) = UnixStream::pair().expect("socket pair");
+    drop(reader);
+    let output = command
+        .env("AW_NO_UPDATE_CHECK", "1")
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run aw");
+    assert_eq!(output.status.code(), Some(141), "{command:?}: {output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{command:?}");
+}
+
+fn aw_unread(args: &[&str], root: &Path) {
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"));
+    assert_ends_quietly_unread(command.args(args).current_dir(root));
+}
+
+#[test]
+fn lint_with_its_output_closed_ends_with_141() {
+    let root = lint_fixture(
+        "\n[template]\ncontract = 1\n",
+        "---\nkind: doctrine\nstatus: live\nclass: standing\n---\n",
+    );
+    aw_unread(&["lint", "--all"], root.path());
+    std::fs::write(
+        root.path().join("context/artefacts.toml"),
+        format!("{LINT_REGISTRY}\n[engagements.old]\nstatus = \"closed\"\nremits = [\"build\"]\n"),
+    )
+    .expect("write registry");
+    aw_unread(&["lint", "--remits"], root.path());
+}
+
+#[test]
+fn init_with_its_output_closed_leaves_no_clone() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let template = local_template(temp.path());
+    let scratch = temp.path().join("scratch");
+    std::fs::create_dir(&scratch).expect("scratch dir");
+
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("aw"));
+    command
+        .args(["init", "--trust-template", "--template"])
+        .arg(&template)
+        .arg(temp.path().join("demo.workspace"))
+        .env("TMPDIR", &scratch);
+    assert_ends_quietly_unread(&mut command);
+
+    // Apple's `git` can leave a cache of its own here.
+    let left = std::fs::read_dir(&scratch)
+        .expect("scratch")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name.to_string_lossy().starts_with("aw-template-"))
+        .count();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn adopt_with_its_output_closed_leaves_no_lock() {
+    let root = tempfile::tempdir().expect("temp dir");
+    write_manifest(root.path(), "w", "");
+    git_in(
+        root.path(),
+        &["init", "-q", "--initial-branch=main", "member"],
+    );
+    let url = "https://host.invalid/member";
+    git_in(
+        &root.path().join("member"),
+        &["remote", "add", "origin", url],
+    );
+
+    aw_unread(&["adopt", "member"], root.path());
+
+    assert!(!root.path().join(".aw-adopt.lock").exists());
 }

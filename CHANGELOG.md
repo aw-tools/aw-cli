@@ -23,8 +23,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `https::` prefix, or with extra slashes before the host (#95)
 - Ctrl-C or closing the terminal no longer strands `git` or its lock files, and
   waits up to 5 seconds for an `aw fast-forward` update (#98)
-- `aw doctor`, `aw sync` and `aw fast-forward` end without a crash message when
-  the program reading their output closes early (#99)
+- Every command ends without a crash message when the program reading its output
+  closes early (#99)
 - `aw doctor` keeps its 10-second limit per remote when a shared `ssh`
   connection stays open (#101)
 - `aw init` refuses a password in any `://` template address, not only HTTP(S)

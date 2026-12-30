@@ -221,9 +221,10 @@ fn run() -> Result<bool> {
 fn status(root: &Path, json: bool, exit_code: bool) -> Result<bool> {
     let report = status::build(root)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        fetch::print_line(&serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", report.render_human());
+        let text = report.render_human();
+        fetch::print_line(text.strip_suffix('\n').unwrap_or(&text));
     }
     Ok(!exit_code || !report.has_findings())
 }
@@ -330,30 +331,30 @@ fn init_into(
         &prepared.sha,
         applied,
     )?;
+    let source_line = reporting::init_source(&source.url, &prepared.reference, &prepared.sha);
+    // `print_line` can end the process, which would leave the clone behind.
+    drop(prepared);
 
     if git::is_repo(&root) {
-        println!("{}", reporting::init_existing_repo());
+        fetch::print_line(&reporting::init_existing_repo());
     } else {
         git::init(&root)?;
-        println!("{}", reporting::init_new_repo());
+        fetch::print_line(&reporting::init_new_repo());
     }
 
     for (key, value) in garden::identity_pairs(manifest.identity.as_ref()) {
         git::set_config(&root, key, &value)?;
     }
 
-    println!(
-        "{}",
-        reporting::init_source(&source.url, &prepared.reference, &prepared.sha)
-    );
+    fetch::print_line(&source_line);
     if created.is_empty() {
-        println!("{}", reporting::init_unchanged_template());
+        fetch::print_line(&reporting::init_unchanged_template());
     } else {
         for path in &created {
-            println!("{}", reporting::init_created_template_path(path));
+            fetch::print_line(&reporting::init_created_template_path(path));
         }
     }
-    println!("{}", reporting::init_name(&name));
+    fetch::print_line(&reporting::init_name(&name));
 
     eprintln!();
     eprintln!("{}", reporting::init_next_step());
@@ -408,24 +409,18 @@ fn set_workspace_name(root: &Path, name: &str) -> Result<()> {
 /// script or agent driving `aw` does not read it as a clean run.
 fn bootstrap(root: &Path) -> Result<bool> {
     let manifest = Manifest::load(root)?;
-    println!(
-        "{}",
-        reporting::bootstrap_workspace(&manifest.workspace.name)
-    );
+    fetch::print_line(&reporting::bootstrap_workspace(&manifest.workspace.name));
 
     // Phase 1 — repositories.
     let regenerated = garden::write_trees(root, &manifest)?;
-    println!(
-        "{}",
-        reporting::bootstrap_trees(regenerated, manifest.repos.len())
-    );
+    fetch::print_line(&reporting::bootstrap_trees(
+        regenerated,
+        manifest.repos.len(),
+    ));
     garden::grow(root, &manifest)?;
     for repo in &manifest.repos {
         let path = garden::checkout_path(root, &repo.path);
-        println!(
-            "{}",
-            reporting::bootstrap_repo(&repo.path, git::is_repo(&path))
-        );
+        fetch::print_line(&reporting::bootstrap_repo(&repo.path, git::is_repo(&path)));
     }
 
     // Phase 2 — configuration. Garden applies this to the trees it manages;
@@ -437,42 +432,43 @@ fn bootstrap(root: &Path) -> Result<bool> {
             changed += 1;
         }
     }
-    println!("{}", reporting::bootstrap_config(changed, pairs.len()));
+    fetch::print_line(&reporting::bootstrap_config(changed, pairs.len()));
     if root.join(HOOKS_DIR).is_dir() {
         let changed = git::set_config_if_unset(root, HOOKS_CONFIG_KEY, HOOKS_DIR)?;
         let value = git::config_value(root, HOOKS_CONFIG_KEY)?.unwrap_or_default();
-        println!("{}", reporting::bootstrap_hooks(changed, &value));
+        fetch::print_line(&reporting::bootstrap_hooks(changed, &value));
     }
 
     // Phase 3 — skills.
     let resolution = skills::resolve(root, &manifest)?;
     for (harness, changed) in skills::link(root, &resolution)? {
-        println!("{}", reporting::bootstrap_skills(harness, changed));
+        fetch::print_line(&reporting::bootstrap_skills(harness, changed));
     }
     for skill in &resolution.linked {
-        println!(
-            "{}",
-            reporting::bootstrap_skill(&skill.name, skill.origin.label())
-        );
+        fetch::print_line(&reporting::bootstrap_skill(
+            &skill.name,
+            skill.origin.label(),
+        ));
     }
     for (loser, winner) in &resolution.shadowed {
         let path = loser.target.strip_prefix(root).unwrap_or(&loser.target);
-        println!(
-            "{}",
-            reporting::bootstrap_shadowed(&loser.name, &path.display().to_string(), winner.label())
-        );
+        fetch::print_line(&reporting::bootstrap_shadowed(
+            &loser.name,
+            &path.display().to_string(),
+            winner.label(),
+        ));
     }
     for missing in &resolution.missing_dirs {
-        println!(
-            "{}",
-            reporting::bootstrap_missing_skill_dir(&missing.repo, &missing.dir)
-        );
+        fetch::print_line(&reporting::bootstrap_missing_skill_dir(
+            &missing.repo,
+            &missing.dir,
+        ));
     }
     for unmatched in &resolution.unmatched_only {
-        println!(
-            "{}",
-            reporting::bootstrap_unmatched_only(&unmatched.repo, &unmatched.entry)
-        );
+        fetch::print_line(&reporting::bootstrap_unmatched_only(
+            &unmatched.repo,
+            &unmatched.entry,
+        ));
     }
 
     // Phase 3b — agent definitions.
@@ -486,47 +482,41 @@ fn bootstrap(root: &Path) -> Result<bool> {
         .iter()
         .filter(|r| !git::is_repo(&garden::checkout_path(root, &r.path)))
         .count();
-    println!(
-        "{}",
-        reporting::bootstrap_verify(
-            manifest.repos.len(),
-            missing,
-            resolution.linked.len(),
-            resolution.shadowed.len()
-        )
-    );
+    fetch::print_line(&reporting::bootstrap_verify(
+        manifest.repos.len(),
+        missing,
+        resolution.linked.len(),
+        resolution.shadowed.len(),
+    ));
     Ok(missing == 0)
 }
 
 /// Print the agent-definition portion of `aw bootstrap`'s output. Split out of
 /// `bootstrap` to keep that function under clippy's line-count lint.
 fn report_agent_resolution(root: &Path, changed: usize, resolution: &agents::Resolution) {
-    println!("{}", reporting::bootstrap_agents(changed));
+    fetch::print_line(&reporting::bootstrap_agents(changed));
     for agent in &resolution.linked {
-        println!("{}", reporting::bootstrap_agent(&agent.name, &agent.repo));
+        fetch::print_line(&reporting::bootstrap_agent(&agent.name, &agent.repo));
     }
     for (loser, winner_repo) in &resolution.shadowed {
         let path = loser.target.strip_prefix(root).unwrap_or(&loser.target);
-        println!(
-            "{}",
-            reporting::bootstrap_agent_shadowed(
-                &loser.name,
-                &path.display().to_string(),
-                winner_repo
-            )
-        );
+        fetch::print_line(&reporting::bootstrap_agent_shadowed(
+            &loser.name,
+            &path.display().to_string(),
+            winner_repo,
+        ));
     }
     for missing in &resolution.missing_dirs {
-        println!(
-            "{}",
-            reporting::bootstrap_missing_agent_dir(&missing.repo, &missing.dir)
-        );
+        fetch::print_line(&reporting::bootstrap_missing_agent_dir(
+            &missing.repo,
+            &missing.dir,
+        ));
     }
     for unmatched in &resolution.unmatched_only {
-        println!(
-            "{}",
-            reporting::bootstrap_unmatched_agent_only(&unmatched.repo, &unmatched.entry)
-        );
+        fetch::print_line(&reporting::bootstrap_unmatched_agent_only(
+            &unmatched.repo,
+            &unmatched.entry,
+        ));
     }
 }
 

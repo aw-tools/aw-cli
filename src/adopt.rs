@@ -1,6 +1,7 @@
 //! Adopt an existing checkout into the workspace manifest.
 
 use crate::delivery;
+use crate::fetch;
 use crate::git;
 use crate::manifest::{self, Manifest, Repo};
 use crate::reporting;
@@ -38,7 +39,7 @@ pub fn run(path: &Path) -> Result<()> {
         "git common directory",
     )?;
 
-    let _lock = AdoptLock::acquire(&root)?;
+    let lock = AdoptLock::acquire(&root)?;
     let manifest = Manifest::load(&root)?;
     let mut repo = Repo {
         path: relative,
@@ -83,12 +84,14 @@ pub fn run(path: &Path) -> Result<()> {
         .with_context(|| format!("checkout {} has no checked-out branch", checkout.display()))?;
     repo.branch = Some(branch);
     manifest::append_repo(&root, &repo)?;
-    println!(
+    // `print_line` can end the process, which would leave the lock behind.
+    drop(lock);
+    fetch::print_line(&format!(
         "added repo  path={}  url={}  branch={}",
         repo.path,
         repo.url,
         repo.branch.as_deref().unwrap_or_default()
-    );
+    ));
     // The machine-readable line above is the command's stdout; this notice and
     // the review guidance are diagnostics for the operator, so both go to
     // stderr. Live presence detection only (decision 45): nothing about the
