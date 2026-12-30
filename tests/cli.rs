@@ -2022,7 +2022,7 @@ fn the_notice_follows_the_manifest_and_either_switch_stops_it() {
         .saved()
         .replace("[99,0,0]", &current_version_array());
     std::fs::write(releases.path("ws/.aw/updates.json"), saved).expect("edit save file");
-    assert!(releases.sync().is_empty());
+    assert_eq!(releases.sync(), [] as [String; 0]);
 
     // Each switch, over a saved newer release and with a check due.
     releases.forget();
@@ -2059,7 +2059,7 @@ fn a_damaged_or_unwritable_save_file_does_not_fail_sync() {
     }
     releases.forget();
     std::fs::write(releases.path("ws/.aw"), "").expect("a file in the way");
-    assert!(releases.sync().is_empty());
+    assert_eq!(releases.sync(), [] as [String; 0]);
 }
 
 #[test]
@@ -2330,7 +2330,7 @@ fn one_time_limit_ends_the_check_of_two_silent_remotes() {
     );
     let taken = started.elapsed().as_secs();
     assert!((9..16).contains(&taken), "took {taken}s");
-    assert!(releases.sync().is_empty());
+    assert_eq!(releases.sync(), [] as [String; 0]);
     assert_eq!(releases.requests(), 0, "within an hour of a failure");
 }
 

@@ -20,11 +20,10 @@ and those are made there first.
 
 Run `just setup` once per clone: it points git at `.githooks`, whose pre-commit
 hook checks formatting with dprint. Run `just ci` before pushing. The `CI`
-workflow also checks against Rust 1.85.0
-(`cargo +1.85.0 check --locked --all-targets`), cross-compiles release builds
-for five targets and runs the changelog check, so a change that passes here can
-still fail there. The Rust toolchain is pinned in `rust-toolchain.toml`, and
-throwaway files go under `tmp/`, which is ignored.
+workflow also cross-compiles release builds for five targets and runs the
+changelog check, so a change that passes here can still fail there. The Rust
+toolchain is pinned in `rust-toolchain.toml`, and throwaway files go under
+`tmp/`, which is ignored.
 
 A change to what a verb does is not finished when the suite passes. Build the
 binary, install it, and drive the changed behaviour through a real workspace.

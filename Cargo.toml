@@ -5,7 +5,7 @@ edition = "2024"
 homepage = "https://github.com/aw-tools/agentic-workspace"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aw-tools/aw-cli"
-rust-version = "1.85"
+rust-version = "1.101"
 description = "Provision multi-repo workspaces that keep the agents' record in git"
 
 [[bin]]

@@ -140,8 +140,7 @@ pub fn resolve(root: &Path, manifest: &Manifest) -> Result<Resolution> {
         // counts as matched. Whatever remains matched no discovered skill.
         let mut pending: BTreeSet<&str> = config
             .only
-            .map(|names| names.iter().map(String::as_str).collect())
-            .unwrap_or_default();
+            .map_or_default(|names| names.iter().map(String::as_str).collect());
         for dir in dirs {
             let source = checkout.join(dir);
             if configured && !source.is_dir() {

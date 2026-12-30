@@ -148,27 +148,6 @@ jobs:
       - name: Run the tests
         run: just test
 
-  msrv:
-    name: MSRV (1.85.0)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.warm == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install the Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
-        with:
-          rustflags: ""
-          toolchain: "1.85.0"
-
-      - name: Check against the minimum Rust version
-        run: cargo check --locked --all-targets
-
   doc:
     name: Doc
     needs: changes
@@ -427,7 +406,6 @@ jobs:
       - fmt
       - clippy
       - test
-      - msrv
       - doc
       - deny
       - e2e
@@ -446,7 +424,7 @@ jobs:
             echo "Detecting changes ended with result: ${{ needs.changes.result }}"
             exit 1
           fi
-          results=("${{ needs.fmt.result }}" "${{ needs.clippy.result }}" "${{ needs.test.result }}" "${{ needs.msrv.result }}" "${{ needs.doc.result }}" "${{ needs.deny.result }}" "${{ needs.e2e.result }}" "${{ needs.cross-compile.result }}" "${{ needs.prose.result }}" "${{ needs.scripts.result }}" "${{ needs.workflows.result }}" "${{ needs.changelog.result }}")
+          results=("${{ needs.fmt.result }}" "${{ needs.clippy.result }}" "${{ needs.test.result }}" "${{ needs.doc.result }}" "${{ needs.deny.result }}" "${{ needs.e2e.result }}" "${{ needs.cross-compile.result }}" "${{ needs.prose.result }}" "${{ needs.scripts.result }}" "${{ needs.workflows.result }}" "${{ needs.changelog.result }}")
           for r in "${results[@]}"; do
             if [[ "$r" == "success" || "$r" == "skipped" ]]; then continue; fi
             echo "Job failed with result: $r"

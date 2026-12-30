@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn an_empty_list_opts_into_nothing() {
         let value: toml::Value = toml::from_str("p = []").unwrap();
-        assert!(recognise(&value["p"]).unwrap().is_empty());
+        assert_eq!(recognise(&value["p"]).unwrap(), [] as [Proposal; 0]);
     }
 
     #[test]

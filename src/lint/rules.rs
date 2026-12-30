@@ -288,7 +288,10 @@ status = \"open\"
 
     #[test]
     fn a_clean_artefact_has_no_findings() {
-        assert!(rules_for("---\nkind: minute\nstatus: open\n---\nBody.\n").is_empty());
+        assert_eq!(
+            rules_for("---\nkind: minute\nstatus: open\n---\nBody.\n"),
+            [] as [Rule; 0]
+        );
     }
 
     #[test]
@@ -355,12 +358,12 @@ status = \"open\"
 
     #[test]
     fn marks_agree_across_artefacts_whatever_their_status() {
-        assert!(
+        assert_eq!(
             marks_for(&[
                 "1. One. **Superseded by:** 2.\n",
                 "2. Two. **Supersedes:** 1.\n"
-            ])
-            .is_empty()
+            ]),
+            [] as [(String, String, Rule); 0]
         );
     }
 
@@ -406,12 +409,12 @@ status = \"open\"
             rules("1. One. **Superseded by:** 2.\n2. Two. **Supersedes:** 1.\n2. Again.\n"),
             [Rule::EntryMarkUnmatched]
         );
-        assert!(
+        assert_eq!(
             rules(
                 "1. One. **Superseded by:** 2.\n2. Two. **Supersedes:** 1.\n\
                  2. Again. **Supersedes:** 1.\n"
-            )
-            .is_empty()
+            ),
+            [] as [Rule; 0]
         );
     }
 

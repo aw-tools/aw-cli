@@ -240,8 +240,8 @@ mod tests {
             check_declaration(template(&format!("[template]\ncontract = 1\n{proposals}")).as_ref())
                 .unwrap()
         };
-        assert!(declared("").is_empty());
-        assert!(declared("proposals = []").is_empty());
+        assert_eq!(declared(""), [] as [Proposal; 0]);
+        assert_eq!(declared("proposals = []"), [] as [Proposal; 0]);
         assert_eq!(
             declared("proposals = [\"supersession-marks\"]"),
             [Proposal::SupersessionMarks]

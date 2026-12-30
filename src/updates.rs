@@ -170,15 +170,15 @@ pub fn run(root: &Path, manifest: &Manifest) -> Vec<String> {
     });
 
     let mut failures = Vec::new();
-    if let (Some(held), Some(outcome)) = (saved.template.as_mut(), template) {
-        if let Some(failure) = held.check.record(now, outcome) {
-            failures.push(("template", failure.phrase()));
-        }
+    if let (Some(held), Some(outcome)) = (saved.template.as_mut(), template)
+        && let Some(failure) = held.check.record(now, outcome)
+    {
+        failures.push(("template", failure.phrase()));
     }
-    if let Some(outcome) = aw {
-        if let Some(failure) = saved.aw.record(now, outcome) {
-            failures.push(("aw", failure.phrase()));
-        }
+    if let Some(outcome) = aw
+        && let Some(failure) = saved.aw.record(now, outcome)
+    {
+        failures.push(("aw", failure.phrase()));
     }
     // An unsaved result is checked for again by the next sync.
     let _ = save(&directory, &saved);
@@ -260,10 +260,10 @@ fn notices(saved: &Saved, manifest: &Manifest) -> Vec<Notice> {
     if is_off(manifest) {
         return notices;
     }
-    if let Some(release) = saved.aw.result {
-        if is_newer(release, env!("CARGO_PKG_VERSION")) {
-            notices.push(Notice::Aw { release });
-        }
+    if let Some(release) = saved.aw.result
+        && is_newer(release, env!("CARGO_PKG_VERSION"))
+    {
+        notices.push(Notice::Aw { release });
     }
 
     let target = target(manifest).filter(|target| !target.url.is_empty());

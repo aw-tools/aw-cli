@@ -782,7 +782,7 @@ mod tests {
         let check = doctor_hook_live(Path::new("/w/.githooks/pre-commit"), false);
         assert!(doctor_check(false, &check).starts_with("FAIL"));
         assert!(check.detail.contains("missing or not executable"));
-        assert!(!check.remedy.is_empty());
+        assert_ne!(check.remedy, "");
     }
 
     #[test]

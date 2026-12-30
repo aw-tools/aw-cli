@@ -693,10 +693,8 @@ pub fn resolve_commit(dir: &Path, reference: Option<&str>) -> Result<String> {
         && reference
             .chars()
             .all(|character| character.is_ascii_hexdigit());
-    if is_hex_object_id {
-        if let Ok(sha) = rev_parse_commit(dir, reference) {
-            return Ok(sha);
-        }
+    if is_hex_object_id && let Ok(sha) = rev_parse_commit(dir, reference) {
+        return Ok(sha);
     }
 
     let tag = format!("refs/tags/{reference}");
@@ -1115,10 +1113,11 @@ pub fn probe_remote(url: &str, branch: Option<&str>) -> RemoteProbe {
     // A pinned-branch probe that connects but matches no ref exits non-zero
     // with empty stderr (`ls-remote --exit-code`): the remote is fine, the
     // branch just is not there.
-    if let Some(name) = branch {
-        if !output.status.success() && stderr.is_empty() {
-            return RemoteProbe::MissingBranch(name.to_owned());
-        }
+    if let Some(name) = branch
+        && !output.status.success()
+        && stderr.is_empty()
+    {
+        return RemoteProbe::MissingBranch(name.to_owned());
     }
     classify_probe(output.status.success(), stderr)
 }
@@ -1521,10 +1520,10 @@ mod tests {
     fn read_pid(path: &Path) -> i32 {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                if let Ok(pid) = text.trim().parse::<i32>() {
-                    return pid;
-                }
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                return pid;
             }
             assert!(
                 Instant::now() < deadline,

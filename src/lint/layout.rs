@@ -655,7 +655,7 @@ class = \"ephemeral\"
 
         git(root, &["add", "--all"]);
         write(root, "context/NOTES.md", CLASSED);
-        assert!(staged_findings(root).is_empty());
+        assert_eq!(staged_findings(root), [] as [(String, Rule); 0]);
     }
 
     #[test]
@@ -718,12 +718,12 @@ class = \"ephemeral\"
         git(root, &["init", "--quiet"]);
         write(root, REGISTRY, "");
         git(root, &["add", "--all"]);
-        assert!(staged_findings(root).is_empty());
+        assert_eq!(staged_findings(root), [] as [(String, Rule); 0]);
 
         commit_all(root);
         write(root, REGISTRY, STAGED_REGISTRY);
         git(root, &["add", "--all"]);
-        assert!(staged_findings(root).is_empty());
+        assert_eq!(staged_findings(root), [] as [(String, Rule); 0]);
     }
 
     #[test]
