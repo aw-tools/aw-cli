@@ -653,12 +653,11 @@ fn split(old: &[usize], new: &[usize]) -> (usize, usize) {
                 backward_high += 2;
             } else if y > ends_y {
                 backward_low += 2;
-            } else if !odd {
-                if let Some((ahead, ahead_y)) =
+            } else if !odd
+                && let Some((ahead, ahead_y)) =
                     mirrored(&forward, diagonal).filter(|(ahead, _)| ahead + x >= ends_x)
-                {
-                    return (ahead, ahead_y);
-                }
+            {
+                return (ahead, ahead_y);
             }
         }
     }
@@ -906,7 +905,7 @@ class = \"binding\"
 
     #[test]
     fn a_commit_may_record_the_terminal_state_for_a_later_one_to_delete() {
-        assert!(rules_for(Some("open"), "graduated").is_empty());
+        assert_eq!(rules_for(Some("open"), "graduated"), [] as [Rule; 0]);
     }
 
     #[test]
@@ -946,7 +945,7 @@ class = \"binding\"
 
     #[test]
     fn residue_carried_into_another_class_is_not_an_archive() {
-        assert!(rules_for_rename("log", "active").is_empty());
+        assert_eq!(rules_for_rename("log", "active"), [] as [Rule; 0]);
     }
 
     #[test]
@@ -1273,30 +1272,45 @@ class = \"binding\"
     #[test]
     fn an_added_entry_superseding_one_of_another_date_does_not_warn() {
         let after = superseded_by("**Use JSON (2026-10-27).**");
-        assert!(same_day(Some(&[RECORDED]), &[&after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[RECORDED]), &[&after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
     fn an_undated_side_does_not_warn() {
         let after = superseded_by("**Use JSON.**");
-        assert!(same_day(Some(&[RECORDED]), &[&after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[RECORDED]), &[&after], MARKS),
+            [] as [(String, String); 0]
+        );
         let before = "1. **Use TOML.** One.\n";
         let after = "1. **Use TOML.** One. **Superseded by:** 2.\n\
                      2. **Use JSON (2026-10-26).** Two. **Supersedes:** 1.\n";
-        assert!(same_day(Some(&[before]), &[after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[before]), &[after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
     fn a_mark_added_to_a_recorded_entry_does_not_warn() {
         let before = "1. **Use TOML (2026-10-26).** One.\n2. **Use JSON (2026-10-26).** Two.\n";
         let after = superseded_by("**Use JSON (2026-10-26).**");
-        assert!(same_day(Some(&[before]), &[&after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[before]), &[&after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
     fn a_commit_with_no_head_does_not_warn() {
         let after = superseded_by("**Use JSON (2026-10-26).**");
-        assert!(same_day(None, &[&after], MARKS).is_empty());
+        assert_eq!(
+            same_day(None, &[&after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
@@ -1312,13 +1326,19 @@ class = \"binding\"
     #[test]
     fn without_the_proposal_a_same_day_entry_does_not_warn() {
         let after = superseded_by("**Use JSON (2026-10-26).**");
-        assert!(same_day(Some(&[RECORDED]), &[&after], &[]).is_empty());
+        assert_eq!(
+            same_day(Some(&[RECORDED]), &[&after], &[]),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
     fn an_added_entry_whose_title_nests_a_bold_run_does_not_warn() {
         let after = superseded_by("**Use **only** JSON (2026-10-26).**");
-        assert!(same_day(Some(&[RECORDED]), &[&after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[RECORDED]), &[&after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
@@ -1331,20 +1351,29 @@ class = \"binding\"
     fn a_supersedes_mark_naming_no_entry_does_not_warn() {
         let after = "1. **Use TOML (2026-10-26).** One.\n\
                      2. **Use JSON (2026-10-26).** Two. **Supersedes:** 9.\n";
-        assert!(same_day(Some(&[RECORDED]), &[after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[RECORDED]), &[after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
     fn an_added_entry_with_a_bold_run_only_in_its_body_does_not_warn() {
         let after = "1. **Use TOML (2026-10-26).** One. **Superseded by:** 2.\n\
                      2. Use JSON, as ruled **on 2026-10-26**. **Supersedes:** 1.\n";
-        assert!(same_day(Some(&[RECORDED]), &[after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[RECORDED]), &[after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
     fn an_added_entry_whose_title_nests_a_bold_run_after_its_date_does_not_warn() {
         let after = superseded_by("**Use JSON (2026-10-26) over **TOML**.**");
-        assert!(same_day(Some(&[RECORDED]), &[&after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[RECORDED]), &[&after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
@@ -1361,7 +1390,10 @@ class = \"binding\"
     fn an_added_entry_whose_opening_bold_run_is_unclosed_does_not_warn() {
         let after = "1. **Use TOML (2026-10-26).** One. **Superseded by:** 2.\n\
                      2. **Use JSON (2026-10-26). Two, as **ruled**. **Supersedes:** 1.\n";
-        assert!(same_day(Some(&[RECORDED]), &[after], MARKS).is_empty());
+        assert_eq!(
+            same_day(Some(&[RECORDED]), &[after], MARKS),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
@@ -1840,7 +1872,10 @@ class = \"binding\"
 
     #[test]
     fn a_diff_finds_each_maximal_run_of_differing_words() {
-        assert!(diff(&["a", "b"], &["a", "b"]).is_empty());
+        assert_eq!(
+            diff(&["a", "b"], &["a", "b"]),
+            [] as [(Range<usize>, Range<usize>); 0]
+        );
         assert_eq!(
             diff(&["a", "b", "c"], &["a", "x", "y", "c"]),
             [(1..2, 1..3)]

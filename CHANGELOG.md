@@ -6,6 +6,10 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Building `aw` from source needs Rust 1.101 or later (#105)
+
 ## [0.9.0] - 2026-12-30
 
 ### Changed

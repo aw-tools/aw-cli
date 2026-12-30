@@ -453,9 +453,7 @@ fn thematic(text: &str) -> bool {
         .bytes()
         .filter(|byte| !matches!(byte, b' ' | b'\t'))
         .collect();
-    marks.len() >= 3
-        && [b'-', b'*', b'_'].contains(&marks[0])
-        && marks.iter().all(|byte| *byte == marks[0])
+    marks.len() >= 3 && b"-*_".contains(&marks[0]) && marks.iter().all(|byte| *byte == marks[0])
 }
 
 /// Whether a line, its indentation removed, can underline a setext heading.
@@ -507,10 +505,7 @@ fn heading_entry(text: &str) -> Option<(u64, &str, &str)> {
 /// The fence a line opens: its character and length.
 fn opens(text: &str) -> Option<(u8, usize)> {
     let text = text.trim_start();
-    let byte = *text
-        .as_bytes()
-        .first()
-        .filter(|b| [b'`', b'~'].contains(b))?;
+    let byte = *text.as_bytes().first().filter(|b| b"`~".contains(b))?;
     let length = text.bytes().take_while(|b| *b == byte).count();
     (length >= 3 && (byte == b'~' || !text[length..].contains('`'))).then_some((byte, length))
 }
@@ -808,7 +803,7 @@ mod tests {
     fn consecutive_entries_need_no_blank_line() {
         let body = parse("1. One.\n2. Two.\n3. Three.\n");
         assert_eq!(numbers(&body), [1, 2, 3]);
-        assert!(body.outside.is_empty());
+        assert_eq!(body.outside, [] as [&str; 0]);
     }
 
     #[test]
@@ -892,8 +887,8 @@ mod tests {
              `**Superseded\n   by:** 5.` stamp; ``a ` **Supersedes:** 1.`` too.\n",
         );
         let entry = &body.entries[0];
-        assert!(entry.supersedes.is_empty());
-        assert!(entry.superseded_by.is_empty());
+        assert_eq!(entry.supersedes, [] as [u64; 0]);
+        assert_eq!(entry.superseded_by, [] as [u64; 0]);
         assert_eq!(entry.words.len(), 18);
     }
 
@@ -950,7 +945,7 @@ mod tests {
     #[test]
     fn an_indented_code_block_hides_a_legacy_note() {
         let body = parse("1. Ruling.\n\n       SUPERSEDED by 3.\n");
-        assert!(body.entries[0].noted.is_empty());
+        assert_eq!(body.entries[0].noted, [] as [u64; 0]);
         assert_eq!(body.entries[0].words, ["Ruling.", "SUPERSEDED", "by", "3."]);
     }
 
@@ -975,13 +970,13 @@ mod tests {
     #[test]
     fn a_dash_after_an_item_paragraph_opens_a_bullet_whose_code_hides_a_mark() {
         let body = parse("1. a\n-\n       **Supersedes:** 3.\n");
-        assert!(body.entries[0].supersedes.is_empty());
+        assert_eq!(body.entries[0].supersedes, [] as [u64; 0]);
     }
 
     #[test]
     fn an_underline_inside_the_item_still_closes_the_paragraph() {
         let body = parse("1. a\n   ===\n       **Supersedes:** 3.\n");
-        assert!(body.entries[0].supersedes.is_empty());
+        assert_eq!(body.entries[0].supersedes, [] as [u64; 0]);
     }
 
     #[test]
@@ -1008,25 +1003,25 @@ mod tests {
     #[test]
     fn code_on_an_items_first_line_hides_a_mark() {
         let body = parse("1.     **Supersedes:** 3.\n");
-        assert!(body.entries[0].supersedes.is_empty());
+        assert_eq!(body.entries[0].supersedes, [] as [u64; 0]);
     }
 
     #[test]
     fn code_in_a_nested_bullet_hides_a_mark() {
         let body = parse("1. a\n\n   - b\n\n           **Supersedes:** 3.\n");
-        assert!(body.entries[0].supersedes.is_empty());
+        assert_eq!(body.entries[0].supersedes, [] as [u64; 0]);
     }
 
     #[test]
     fn code_after_a_fence_closes_hides_a_mark() {
         let body = parse("1. a\n\n   ```\n   x\n   ```\n\n       **Supersedes:** 3.\n");
-        assert!(body.entries[0].supersedes.is_empty());
+        assert_eq!(body.entries[0].supersedes, [] as [u64; 0]);
     }
 
     #[test]
     fn tab_indented_code_hides_a_mark() {
         let body = parse("1. a\n\n\t\t**Supersedes:** 3.\n");
-        assert!(body.entries[0].supersedes.is_empty());
+        assert_eq!(body.entries[0].supersedes, [] as [u64; 0]);
     }
 
     #[test]
@@ -1164,7 +1159,7 @@ mod tests {
         }
         let body = parse("1. Use TOML.\n   ```\n   x\n**Superseded by:** 2.\n");
         assert_eq!(body.entries[0].superseded_by, [2]);
-        assert!(body.outside.is_empty());
+        assert_eq!(body.outside, [] as [&str; 0]);
     }
 
     #[test]
@@ -1235,7 +1230,7 @@ mod tests {
     fn a_heading_indented_in_an_open_list_item_stays_inside_it() {
         let body = parse("1. First\n\n   ## Section\n\nAfter.\n");
         assert_eq!(body.entries[0].words, ["First", "##", "Section", "After."]);
-        assert!(body.outside.is_empty());
+        assert_eq!(body.outside, [] as [&str; 0]);
     }
 
     #[test]
@@ -1271,7 +1266,7 @@ mod tests {
         let body = parse("1. First\n\nPara.\n2. Second\n");
         assert_eq!(numbers(&body), [1]);
         assert_eq!(body.entries[0].words, ["First", "Para.", "2.", "Second"]);
-        assert!(body.outside.is_empty());
+        assert_eq!(body.outside, [] as [&str; 0]);
     }
 
     #[test]
@@ -1338,7 +1333,7 @@ mod tests {
     fn a_fence_opened_after_a_closed_list_item_keeps_lines_indented_short_of_it() {
         let body = parse("1. First\n\nPara.\n\n  ```\n**Superseded by:** 2.\n  ```\n\n2. Second\n");
         assert_eq!(numbers(&body), [1, 2]);
-        assert!(body.entries[0].superseded_by.is_empty());
+        assert_eq!(body.entries[0].superseded_by, [] as [u64; 0]);
         assert_eq!(body.entries[1].words, ["Second"]);
     }
 
@@ -1356,7 +1351,7 @@ mod tests {
             body.entries[0].words,
             ["a", "-", "b", "deep", "lazy", "##", "H"]
         );
-        assert!(body.outside.is_empty());
+        assert_eq!(body.outside, [] as [&str; 0]);
     }
 
     #[test]
@@ -1404,7 +1399,7 @@ mod tests {
             body.entries[0].words,
             ["a", "-", "b", "-", "c", "deep", "lazy", "##", "H"]
         );
-        assert!(body.outside.is_empty());
+        assert_eq!(body.outside, [] as [&str; 0]);
     }
 
     #[test]
@@ -1473,7 +1468,7 @@ mod tests {
     #[test]
     fn a_fence_on_a_top_level_bullet_s_first_line_opens() {
         let body = parse("1. a\n\n- ```\n  **Superseded by:** 2.\n  ```\n");
-        assert!(body.entries[0].superseded_by.is_empty());
+        assert_eq!(body.entries[0].superseded_by, [] as [u64; 0]);
         assert_eq!(
             body.entries[0].words,
             ["a", "-", "```", "**Superseded", "by:**", "2.", "```"]
@@ -1483,7 +1478,7 @@ mod tests {
     #[test]
     fn a_fence_on_a_top_level_bullet_s_first_line_opens_in_a_heading_entry() {
         let body = parse("## 1. Title\n\n- ```\n  **Superseded by:** 2.\n  ```\n");
-        assert!(body.entries[0].superseded_by.is_empty());
+        assert_eq!(body.entries[0].superseded_by, [] as [u64; 0]);
         assert_eq!(
             body.entries[0].words,
             ["Title", "-", "```", "**Superseded", "by:**", "2.", "```"]
@@ -1573,10 +1568,9 @@ mod tests {
             entry.words,
             ["Write", "\\`", "for", "a", "backtick.", "Then", "`x`."]
         );
-        assert!(
-            parse("2. A \\\\`**Supersedes:** 1.` span.\n").entries[0]
-                .supersedes
-                .is_empty()
+        assert_eq!(
+            parse("2. A \\\\`**Supersedes:** 1.` span.\n").entries[0].supersedes,
+            [] as [u64; 0]
         );
     }
 
@@ -1650,10 +1644,9 @@ mod tests {
             assert_eq!(entry.noted, [2], "{text}");
             assert_eq!(entry.words, words, "{text}");
         }
-        assert!(
-            parse("1. SUPERSEDED by none.\n").entries[0]
-                .noted
-                .is_empty()
+        assert_eq!(
+            parse("1. SUPERSEDED by none.\n").entries[0].noted,
+            [] as [u64; 0]
         );
     }
 
@@ -1794,7 +1787,7 @@ mod tests {
                 "Mercurial."
             ]
         );
-        assert!(body.outside.is_empty());
+        assert_eq!(body.outside, [] as [&str; 0]);
     }
 
     #[test]
@@ -1913,7 +1906,7 @@ mod tests {
         assert_eq!(body.entries[0].supersedes, [0]);
         assert_eq!(body.entries[0].words, ["A", "`", "Text", "`"]);
         let body = parse("1. A `\n   Text **Supersedes:** 0. `\n");
-        assert!(body.entries[0].supersedes.is_empty());
+        assert_eq!(body.entries[0].supersedes, [] as [u64; 0]);
     }
 
     #[test]

@@ -102,10 +102,11 @@ impl Source {
     /// A workspace that already records this template seeds from the ref it
     /// recorded, so a repeat `aw init` stays a no-op after a newer release.
     pub fn pinned_by(&mut self, recorded: Option<&crate::manifest::Template>) {
-        if let Some(recorded) = recorded {
-            if self.reference == Reference::LatestStable && same_source(&recorded.url, &self.url) {
-                self.reference = Reference::Named(recorded.reference.clone());
-            }
+        if let Some(recorded) = recorded
+            && self.reference == Reference::LatestStable
+            && same_source(&recorded.url, &self.url)
+        {
+            self.reference = Reference::Named(recorded.reference.clone());
         }
     }
 }

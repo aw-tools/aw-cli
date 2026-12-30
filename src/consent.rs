@@ -194,10 +194,10 @@ fn top_dir(path: &Path) -> Option<&str> {
 fn listing(entries: &[Acting]) -> Vec<String> {
     let mut per_dir: BTreeMap<&str, usize> = BTreeMap::new();
     for entry in entries {
-        if let Acting::File(path) = entry {
-            if let Some(top) = top_dir(path) {
-                *per_dir.entry(top).or_default() += 1;
-            }
+        if let Acting::File(path) = entry
+            && let Some(top) = top_dir(path)
+        {
+            *per_dir.entry(top).or_default() += 1;
         }
     }
 

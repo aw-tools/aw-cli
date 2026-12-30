@@ -340,6 +340,6 @@ in the tap's history, attributed to the tap App.
 
 None are known.
 
-`just ci` omits cross-compilation and the Rust 1.85.0 check. Before tagging,
-confirm that all five builds passed on the preparation pull request. Record
-workarounds here with their failure and removal condition.
+`just ci` omits cross-compilation. Before tagging, confirm that all five builds
+passed on the preparation pull request. Record workarounds here with their
+failure and removal condition.

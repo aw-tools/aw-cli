@@ -46,7 +46,7 @@ Linux), `aarch64-apple-darwin` and `x86_64-apple-darwin`. On macOS, use
 To uninstall, delete the binary: `aw` writes nothing outside the workspaces you
 create.
 
-Building from source needs a Rust toolchain at 1.85 or later:
+Building from source needs a Rust toolchain at 1.101 or later:
 
 ```sh
 cargo install --git https://github.com/aw-tools/aw-cli aw-cli
