@@ -8,8 +8,10 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `aw doctor` checks member remotes in parallel, and Ctrl-C no longer leaves
-  `git` processes running (#94)
+- `aw doctor` checks member remotes in parallel, 4 at once unless
+  `sync.concurrency` in `workspace.toml` says otherwise (#94)
+- `aw status` reports skill links that `aw bootstrap` would change, and
+  `--exit-code` fails on them (#97)
 
 ### Fixed
 
@@ -19,10 +21,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to `aw sync` (#95)
 - `aw init` also refuses credentials in a template address with an `http::` or
   `https::` prefix, or with extra slashes before the host (#95)
-- `aw status` reports skill links that `aw bootstrap` would change, and
-  `--exit-code` fails on them (#97)
-- Ctrl-C or closing the terminal no longer leaves a lock or a running `git`
-  behind, and lets a running `aw fast-forward` update finish (#98)
+- Ctrl-C or closing the terminal no longer strands `git` or its lock files, and
+  waits up to 5 seconds for an `aw fast-forward` update (#98)
 - `aw doctor`, `aw sync` and `aw fast-forward` end without a crash message when
   the program reading their output closes early (#99)
 

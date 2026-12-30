@@ -1,5 +1,4 @@
-//! `aw` — provision and report on reproducible multi-repository agentic
-//! workspaces.
+//! `aw`: provision multi-repo workspaces that keep the agents' record in git.
 //!
 //! A thin orchestrator. Cloning and per-repository git configuration are
 //! garden's job; `aw` owns the manifest, skill linking, and reporting.
