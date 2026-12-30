@@ -138,7 +138,7 @@ pub fn run_remits(root: &Path, filter: Option<&str>) -> Result<bool> {
     check_declaration(Manifest::load(root)?.template.as_ref())?;
     let registry = layout::read_registry(root)?;
     for line in style::remits(&registry, |dir| root.join(dir).is_dir(), filter) {
-        println!("{line}");
+        crate::fetch::print_line(&line);
     }
     Ok(true)
 }
@@ -163,7 +163,7 @@ fn report(findings: &[rules::Finding]) -> bool {
         match finding.rule.severity() {
             Severity::Failure => {
                 failures += 1;
-                println!("{line}");
+                crate::fetch::print_line(&line);
             }
             Severity::Warning => {
                 warnings += 1;
