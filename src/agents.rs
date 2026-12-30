@@ -8,8 +8,10 @@
 //! precedence, symlink-and-prune.
 
 use crate::manifest::Manifest;
+use crate::pruning::{self, KeptLink};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::DirEntry;
 use std::path::{Component, Path, PathBuf};
 
 /// The one discovery directory Claude Code reads agent definitions from.
@@ -52,6 +54,8 @@ pub struct Resolution {
     /// Configured `only` allowlist entries that matched no discovered
     /// definition.
     pub unmatched_only: Vec<UnmatchedOnly>,
+    /// Links that resolve to no definition and stay.
+    pub kept: Vec<KeptLink>,
 }
 
 /// Resolve every agent definition the manifest makes available, applying
@@ -147,12 +151,39 @@ pub fn resolve(root: &Path, manifest: &Manifest) -> Result<Resolution> {
         }
     }
 
+    let linked: Vec<AgentDefinition> = claimed.into_values().collect();
+    let kept = kept_links(root, manifest, &linked)?;
+    missing_dirs.retain(|m| !pruning::explains_dir(&kept, root, &m.repo, &m.dir));
+    unmatched_only.retain(|u| !pruning::explains_entry(&kept, &u.repo, &u.entry));
+
     Ok(Resolution {
-        linked: claimed.into_values().collect(),
+        linked,
         shadowed,
         missing_dirs,
         unmatched_only,
+        kept,
     })
+}
+
+fn kept_links(
+    root: &Path,
+    manifest: &Manifest,
+    linked: &[AgentDefinition],
+) -> Result<Vec<KeptLink>> {
+    let mut kept = Vec::new();
+    let dir = root.join(AGENTS_DIR);
+    for entry in read_dir(&dir)? {
+        if let Some(source) = unresolved(root, &dir, &entry, linked) {
+            kept.extend(pruning::keeps(
+                root,
+                manifest,
+                pruning::Kind::AgentDefinition,
+                entry.path(),
+                source,
+            ));
+        }
+    }
+    Ok(kept)
 }
 
 /// Create the symlinks for every resolved agent definition inside
@@ -188,24 +219,15 @@ pub fn link(root: &Path, resolution: &Resolution) -> Result<usize> {
 }
 
 /// Remove symlinks in the discovery directory that no longer name a resolved
-/// agent definition. Only symlinks are removed — never real files — and only
-/// those pointing at a source inside the workspace.
+/// agent definition, less those `resolution` keeps. Only symlinks are removed —
+/// never real files — and only those pointing at a source inside the workspace.
 fn prune(root: &Path, dir: &Path, resolution: &Resolution) -> Result<usize> {
     let mut removed = 0;
     for entry in read_dir(dir)? {
         let path = entry.path();
-        if !path.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let stem = name.strip_suffix(".md").unwrap_or(&name);
-        if resolution.linked.iter().any(|d| d.name == stem) {
-            continue;
-        }
-        let Ok(target) = std::fs::read_link(&path) else {
-            continue;
-        };
-        if !normalise(&dir.join(target)).starts_with(root) {
+        if unresolved(root, dir, &entry, &resolution.linked).is_none()
+            || resolution.kept.iter().any(|k| k.path == path)
+        {
             continue;
         }
         std::fs::remove_file(&path)
@@ -213,6 +235,26 @@ fn prune(root: &Path, dir: &Path, resolution: &Resolution) -> Result<usize> {
         removed += 1;
     }
     Ok(removed)
+}
+
+/// Where a link into the workspace that names no resolved definition points.
+fn unresolved(
+    root: &Path,
+    dir: &Path,
+    entry: &DirEntry,
+    linked: &[AgentDefinition],
+) -> Option<PathBuf> {
+    let path = entry.path();
+    if !path.is_symlink() {
+        return None;
+    }
+    let name = entry.file_name().to_string_lossy().into_owned();
+    let stem = name.strip_suffix(".md").unwrap_or(&name);
+    if linked.iter().any(|d| d.name == stem) {
+        return None;
+    }
+    let target = normalise(&dir.join(std::fs::read_link(&path).ok()?));
+    target.starts_with(root).then_some(target)
 }
 
 /// The outcome of resolving an agent source or entry against its checkout
@@ -517,7 +559,34 @@ mod tests {
             Path::new("../../member/.claude/agents/worker.md")
         );
 
-        // Re-linking with a stale entry present prunes it.
+        // Re-linking with a stale entry present prunes it. The member has to
+        // have held and deleted its source.
+        let member = root.join("member");
+        seed_agent(root, "member/.claude/agents/gone");
+        for args in [
+            &["init", "-q", "--initial-branch=main"][..],
+            &["add", "-A"],
+            &["commit", "-qm", "add"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            &["rm", "-q", ".claude/agents/gone.md"],
+            &["commit", "-qm", "drop"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&member)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .expect("run git")
+                .success();
+            assert!(ok, "git {args:?} succeeds");
+        }
         std::os::unix::fs::symlink(
             "../../member/.claude/agents/gone.md",
             root.join(".claude/agents/stale.md"),

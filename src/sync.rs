@@ -5,7 +5,7 @@ use crate::git::FetchOutcome;
 use crate::{
     garden, git,
     manifest::{self, Manifest},
-    reporting, skills, updates,
+    pruning, reporting, skills, updates,
 };
 use anyhow::Result;
 use std::io::Write as _;
@@ -69,6 +69,13 @@ pub fn run(root: &Path, concurrency: Option<usize>) -> Result<bool> {
         fetch::print_line(&reporting::sync_unmatched_only(
             &unmatched.repo,
             &unmatched.entry,
+        ));
+    }
+    for kept in pruning::one_per_name(&resolution.kept) {
+        fetch::print_line(&reporting::kept_skill_link(
+            &kept.repo,
+            &kept.name,
+            &kept.reason,
         ));
     }
 

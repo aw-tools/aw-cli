@@ -6,6 +6,7 @@
 //! skill directory. There is no package manager and no registry.
 
 use crate::manifest::Manifest;
+use crate::pruning::{self, KeptLink};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::DirEntry;
@@ -93,6 +94,8 @@ pub struct Resolution {
     pub missing_dirs: Vec<MissingDir>,
     /// Configured `only` allowlist entries that matched no discovered skill.
     pub unmatched_only: Vec<UnmatchedOnly>,
+    /// Links that resolve to no skill and stay.
+    pub kept: Vec<KeptLink>,
 }
 
 /// Resolve every skill the manifest makes available, applying precedence:
@@ -214,12 +217,37 @@ pub fn resolve(root: &Path, manifest: &Manifest) -> Result<Resolution> {
         }
     }
 
+    let linked: Vec<Skill> = claimed.into_values().collect();
+    let kept = kept_links(root, manifest, &linked)?;
+    missing_dirs.retain(|m| !pruning::explains_dir(&kept, root, &m.repo, &m.dir));
+    unmatched_only.retain(|u| !pruning::explains_entry(&kept, &u.repo, &u.entry));
+
     Ok(Resolution {
-        linked: claimed.into_values().collect(),
+        linked,
         shadowed,
         missing_dirs,
         unmatched_only,
+        kept,
     })
+}
+
+fn kept_links(root: &Path, manifest: &Manifest, linked: &[Skill]) -> Result<Vec<KeptLink>> {
+    let mut kept = Vec::new();
+    for harness in HARNESSES {
+        let dir = root.join(harness.dir);
+        for entry in read_dir(&dir)? {
+            if let Some(source) = unresolved(root, &dir, &entry, linked) {
+                kept.extend(pruning::keeps(
+                    root,
+                    manifest,
+                    pruning::Kind::Skill,
+                    entry.path(),
+                    source,
+                ));
+            }
+        }
+    }
+    Ok(kept)
 }
 
 pub enum LinkAction {
@@ -280,10 +308,11 @@ pub fn link_action(dir: &Path, skill: &Skill) -> Result<Option<LinkAction>> {
 }
 
 /// Remove symlinks in a discovery directory that no longer name a resolved
-/// skill. Only symlinks are removed — never real files or directories — and only
-/// those pointing at a skill source inside the workspace. `aw` links skills
-/// from `.skills/` and member checkouts, both inside `root`; a link whose target
-/// escapes the workspace was placed by the user, so it is left untouched.
+/// skill, less those `resolution` keeps. Only symlinks are removed — never real
+/// files or directories — and only those pointing at a skill source inside the
+/// workspace. `aw` links skills from `.skills/` and member checkouts, both
+/// inside `root`; a link whose target escapes the workspace was placed by the
+/// user, so it is left untouched.
 fn prune(root: &Path, dir: &Path, resolution: &Resolution) -> Result<usize> {
     let mut removed = 0;
     for entry in read_dir(dir)? {
@@ -300,15 +329,22 @@ fn prune(root: &Path, dir: &Path, resolution: &Resolution) -> Result<usize> {
 
 /// Whether [`link`] removes this entry of a discovery directory.
 pub fn prunes(root: &Path, dir: &Path, entry: &DirEntry, resolution: &Resolution) -> bool {
+    unresolved(root, dir, entry, &resolution.linked).is_some()
+        && !resolution.kept.iter().any(|k| k.path == entry.path())
+}
+
+/// Where a link into the workspace that names no resolved skill points.
+fn unresolved(root: &Path, dir: &Path, entry: &DirEntry, linked: &[Skill]) -> Option<PathBuf> {
     let path = entry.path();
     if !path.is_symlink() {
-        return false;
+        return None;
     }
     let name = entry.file_name().to_string_lossy().into_owned();
-    if resolution.linked.iter().any(|s| s.name == name) {
-        return false;
+    if linked.iter().any(|s| s.name == name) {
+        return None;
     }
-    std::fs::read_link(&path).is_ok_and(|target| normalise(&dir.join(target)).starts_with(root))
+    let target = normalise(&dir.join(std::fs::read_link(&path).ok()?));
+    target.starts_with(root).then_some(target)
 }
 
 /// Symlinks in harness discovery directories whose target no longer resolves.
@@ -434,7 +470,7 @@ fn relative_from(from: &Path, to: &Path) -> Result<PathBuf> {
 
 /// Resolve `.` and `..` textually. The targets may not exist yet, so this
 /// cannot go through `canonicalize`.
-fn normalise(path: &Path) -> PathBuf {
+pub fn normalise(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -829,6 +865,7 @@ mod tests {
             shadowed: Vec::new(),
             missing_dirs: Vec::new(),
             unmatched_only: Vec::new(),
+            kept: Vec::new(),
         };
         let removed = prune(&root, &dir, &resolution).expect("prune");
 

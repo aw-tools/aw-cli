@@ -722,6 +722,11 @@ impl SkillLinkSection {
     fn inspect(root: &Path, manifest: &Manifest) -> Result<Self> {
         let resolution = skills::resolve(root, manifest)?;
         let mut pending = pending_links(root, &resolution)?;
+        // A kept link resolves to no skill even where its folder is still there.
+        let mut unresolved = skills::dangling(root)?;
+        unresolved.extend(resolution.kept.iter().map(|k| k.path.clone()));
+        unresolved.sort();
+        unresolved.dedup();
         let resolved = resolution
             .linked
             .into_iter()
@@ -739,7 +744,7 @@ impl SkillLinkSection {
                 winner_origin,
             })
             .collect();
-        let mut dangling = skills::dangling(root)?
+        let mut dangling = unresolved
             .into_iter()
             .map(|path| DanglingSkillLink {
                 name: path.file_name().map_or_else(
