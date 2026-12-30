@@ -2859,6 +2859,31 @@ fn doctor_probes_one_remote_at_a_time_when_sync_concurrency_is_one() {
     assert_eq!(probes.peak(), 1);
 }
 
+#[test]
+fn doctor_does_not_wait_for_a_helper_that_keeps_ssh_errors_open() {
+    let probes = Probes::new(
+        &["alpha"],
+        "",
+        "sleep 20 >/dev/null </dev/null &\n\
+         echo $! >\"$root/helper\"\n\
+         echo denied >&2; exit 255",
+    );
+    let started = std::time::Instant::now();
+    let output = probes.command().output().expect("run aw doctor");
+    let waited = started.elapsed();
+    let helper = std::fs::read_to_string(probes.root.path().join("helper")).expect("helper pid");
+    std::process::Command::new("kill")
+        .arg(helper.trim())
+        .status()
+        .expect("kill");
+
+    assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(remote_lines(&stdout), [("FAIL", "alpha")]);
+    assert!(stdout.contains("unreachable"), "{stdout}");
+    assert!(stdout.contains("denied"), "{stdout}");
+}
+
 /// Ends `aw`, then kills whatever matches `pattern` until nothing does.
 struct Interrupted {
     aw: std::process::Child,

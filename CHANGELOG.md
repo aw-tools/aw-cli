@@ -25,6 +25,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   behind, and lets a running `aw fast-forward` update finish (#98)
 - `aw doctor`, `aw sync` and `aw fast-forward` end without a crash message when
   the program reading their output closes early (#99)
+- `aw doctor` keeps its 10-second limit per remote when a shared `ssh`
+  connection stays open (#101)
 
 ## [0.8.0] - 2026-12-24
 
