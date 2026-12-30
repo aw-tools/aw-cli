@@ -59,9 +59,10 @@ The primary threats are:
   `aw fast-forward`, which runs only when asked and moves a clean checkout on
   its default branch with `git merge --ff-only`. Apart from that move, no
   command checks out, rebases or edits a file inside a managed repository.
-- **Code safety.** `unsafe_code = "deny"` globally; clippy pedantic at warn;
-  dependencies audited by `cargo-deny` in CI (advisories, licences, bans); every
-  third-party GitHub action pinned to a commit hash.
+- **Code safety.** `unsafe_code = "deny"` globally, with one exception: a call
+  in `src/git.rs` that reads whether a signal is ignored. Clippy pedantic at
+  warn; dependencies audited by `cargo-deny` in CI (advisories, licences, bans);
+  every third-party GitHub action pinned to a commit hash.
 
 ## Assumptions
 
