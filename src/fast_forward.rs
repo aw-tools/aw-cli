@@ -18,10 +18,7 @@ use std::path::{Path, PathBuf};
 /// and no move failed.
 pub fn run(root: &Path, concurrency: Option<usize>, dry_run: bool) -> Result<bool> {
     let manifest = Manifest::load(root)?;
-    println!(
-        "{}",
-        reporting::fast_forward_workspace(&manifest.workspace.name)
-    );
+    fetch::print_line(&reporting::fast_forward_workspace(&manifest.workspace.name));
 
     let concurrency = fetch::resolve_concurrency(
         concurrency,
@@ -43,16 +40,13 @@ pub fn run(root: &Path, concurrency: Option<usize>, dry_run: bool) -> Result<boo
         tally.add(count);
     }
 
-    println!(
-        "{}",
-        reporting::fast_forward_verify(
-            tally.advanced,
-            tally.up_to_date,
-            tally.skipped,
-            tally.failed,
-            dry_run
-        )
-    );
+    fetch::print_line(&reporting::fast_forward_verify(
+        tally.advanced,
+        tally.up_to_date,
+        tally.skipped,
+        tally.failed,
+        dry_run,
+    ));
     Ok(tally.failed == 0)
 }
 

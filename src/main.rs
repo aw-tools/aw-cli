@@ -25,7 +25,7 @@ mod updates;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use manifest::Manifest;
-use std::io::{IsTerminal, Write as _};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Mutex, PoisonError, mpsc};
@@ -546,9 +546,9 @@ fn hook_is_live(hooks_dir: &Path) -> bool {
 fn doctor(root: &Path) -> Result<bool> {
     let mut ok = true;
     let mut check = |pass: bool, report: reporting::DoctorCheck| {
-        println!("{}", reporting::doctor_check(pass, &report));
+        fetch::print_line(&reporting::doctor_check(pass, &report));
         if !pass {
-            println!("{}", reporting::doctor_remedy(&report));
+            fetch::print_line(&reporting::doctor_remedy(&report));
             ok = false;
         }
     };
@@ -635,13 +635,11 @@ fn doctor(root: &Path) -> Result<bool> {
         reporting::doctor_skill_links(dangling.len()),
     );
     for path in &dangling {
-        println!("{}", reporting::doctor_dangling_link(path));
+        fetch::print_line(&reporting::doctor_dangling_link(path));
     }
 
-    let mut stdout = std::io::stdout();
     for line in updates::report(root, &manifest).lines() {
-        // `println!` panics on a closed pipe, which would change the exit code.
-        let _ = writeln!(stdout, "{line}");
+        fetch::print_line(&line);
     }
 
     Ok(ok)
@@ -709,7 +707,7 @@ fn doctor_remotes(
             // model is the conservative default, never a fault, so it must not
             // touch `ok`.
             let declared = delivery::declared_in(&root.join(&repo.path));
-            println!("{}", reporting::doctor_delivery_model(&repo.path, declared));
+            fetch::print_line(&reporting::doctor_delivery_model(&repo.path, declared));
         }
     });
 }
@@ -729,8 +727,8 @@ fn doctor_agent_memory(root: &Path) {
             reporting::doctor_agent_memory_unreadable(&settings, &error)
         }
     };
-    println!("{}", reporting::doctor_warn(&report));
-    println!("{}", reporting::doctor_remedy(&report));
+    fetch::print_line(&reporting::doctor_warn(&report));
+    fetch::print_line(&reporting::doctor_remedy(&report));
 }
 
 #[cfg(test)]
