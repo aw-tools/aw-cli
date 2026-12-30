@@ -14,6 +14,7 @@ mod git;
 mod lint;
 mod manifest;
 mod memory;
+mod pruning;
 mod reporting;
 mod skills;
 mod status;
@@ -470,6 +471,13 @@ fn bootstrap(root: &Path) -> Result<bool> {
             &unmatched.entry,
         ));
     }
+    for kept in pruning::one_per_name(&resolution.kept) {
+        fetch::print_line(&reporting::kept_skill_link(
+            &kept.repo,
+            &kept.name,
+            &kept.reason,
+        ));
+    }
 
     // Phase 3b — agent definitions.
     let agent_resolution = agents::resolve(root, &manifest)?;
@@ -516,6 +524,13 @@ fn report_agent_resolution(root: &Path, changed: usize, resolution: &agents::Res
         fetch::print_line(&reporting::bootstrap_unmatched_agent_only(
             &unmatched.repo,
             &unmatched.entry,
+        ));
+    }
+    for kept in pruning::one_per_name(&resolution.kept) {
+        fetch::print_line(&reporting::kept_agent_link(
+            &kept.repo,
+            &kept.name,
+            &kept.reason,
         ));
     }
 }
@@ -618,7 +633,22 @@ fn doctor(root: &Path) -> Result<bool> {
         );
     }
 
-    let dangling = skills::dangling(root)?;
+    doctor_skill_links(root, &resolution, &mut check)?;
+
+    for line in updates::report(root, &manifest).lines() {
+        fetch::print_line(&line);
+    }
+
+    Ok(ok)
+}
+
+fn doctor_skill_links(
+    root: &Path,
+    resolution: &skills::Resolution,
+    check: &mut impl FnMut(bool, reporting::DoctorCheck),
+) -> Result<()> {
+    let mut dangling = skills::dangling(root)?;
+    dangling.retain(|path| !resolution.kept.iter().any(|k| k.path == *path));
     check(
         dangling.is_empty(),
         reporting::doctor_skill_links(dangling.len()),
@@ -626,12 +656,18 @@ fn doctor(root: &Path) -> Result<bool> {
     for path in &dangling {
         fetch::print_line(&reporting::doctor_dangling_link(path));
     }
-
-    for line in updates::report(root, &manifest).lines() {
-        fetch::print_line(&line);
+    for kept in pruning::one_per_name(&resolution.kept) {
+        check(
+            false,
+            reporting::doctor_kept_link(&kept.repo, &kept.name, &kept.reason),
+        );
+        for link in &resolution.kept {
+            if link.repo == kept.repo && link.name == kept.name {
+                fetch::print_line(&reporting::doctor_dangling_link(&link.path));
+            }
+        }
     }
-
-    Ok(ok)
+    Ok(())
 }
 
 fn doctor_remotes(
