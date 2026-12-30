@@ -69,6 +69,55 @@ fn init_rejects_credentials_in_an_http_template_url() {
     .stderr(predicate::str::contains("must not contain credentials"));
 }
 
+#[test]
+fn init_refuses_a_password_in_any_template_url() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let target = temp.path().join("one.ws");
+    for scheme in [
+        "ssh://",
+        "ftp://",
+        "file://",
+        "git://",
+        "SSH://",
+        "ftp::ftp://",
+        "foo://",
+        " http://",
+    ] {
+        let url = format!("{scheme}nobody-user:not-a-password@127.0.0.1:9/x");
+        aw().args(["init", "--trust-template", "--template", &url])
+            .arg(&target)
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("must not contain a password")
+                    .and(predicate::str::contains("nobody-user").not())
+                    .and(predicate::str::contains("not-a-password").not()),
+            );
+        assert!(!target.exists(), "{url}");
+    }
+}
+
+#[test]
+fn init_never_prints_a_password_the_workspace_records() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let template = local_template(temp.path());
+    let root = temp.path().join("one.ws");
+    std::fs::create_dir(&root).expect("workspace dir");
+    write_manifest(
+        &root,
+        "one",
+        "\n[template]\nurl = \"ssh://nobody-user:not-a-password@host.invalid/t\"\nref = \"v1.0.0\"\nsha = \"0\"\n",
+    );
+    aw().args(["init", "--trust-template", "--template"])
+        .args([&template, &root])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("already records template (address withheld)@v1.0.0")
+                .and(predicate::str::contains("not-a-password").not()),
+        );
+}
+
 // --- init: consent for a non-default template -------------------------------
 
 /// A contract-valid template repository with an executable hook and a garden
@@ -2093,6 +2142,9 @@ fn a_recorded_address_with_credentials_is_refused_and_not_copied() {
         "  http://user:s3cret@host.invalid/t.git",
         "http://user:s3cret/rest@host.invalid/t.git",
         "http:///user:s3cret@host.invalid/t.git",
+        "ssh://user:s3cret@host.invalid/t.git",
+        "file://user:s3cret@host.invalid/t.git",
+        "git://user:s3cret@host.invalid/t.git",
     ] {
         releases.record(url, &releases.first, "");
         let output = releases.output(releases.command());

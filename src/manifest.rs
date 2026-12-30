@@ -477,16 +477,25 @@ pub fn validate_template(root: &Path, url: &str, reference: &str, sha: &str) -> 
 
     if let Some(block) = parsed.template.as_ref() {
         let existing = provenance_or_refuse(block)?;
-        anyhow::ensure!(
-            crate::template::same_source(&existing.url, url)
-                && existing.reference == reference
-                && existing.sha == sha,
-            "workspace already records template {}@{} ({})",
-            existing.url,
-            existing.reference,
-            existing.sha
-        );
+        ensure_same_template(&existing, url, reference, sha)?;
     }
+    Ok(())
+}
+
+fn ensure_same_template(existing: &Template, url: &str, reference: &str, sha: &str) -> Result<()> {
+    let shown = if crate::template::reject_credentials(&existing.url).is_ok() {
+        existing.url.as_str()
+    } else {
+        "(address withheld)"
+    };
+    anyhow::ensure!(
+        crate::template::same_source(&existing.url, url)
+            && existing.reference == reference
+            && existing.sha == sha,
+        "workspace already records template {shown}@{} ({})",
+        existing.reference,
+        existing.sha
+    );
     Ok(())
 }
 
@@ -511,15 +520,7 @@ pub fn record_template(
 
     if let Some(block) = parsed.template.as_ref() {
         let existing = provenance_or_refuse(block)?;
-        anyhow::ensure!(
-            crate::template::same_source(&existing.url, url)
-                && existing.reference == reference
-                && existing.sha == sha,
-            "workspace already records template {}@{} ({})",
-            existing.url,
-            existing.reference,
-            existing.sha
-        );
+        ensure_same_template(&existing, url, reference, sha)?;
         return Ok(parsed);
     }
 

@@ -25,6 +25,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   behind, and lets a running `aw fast-forward` update finish (#98)
 - `aw doctor`, `aw sync` and `aw fast-forward` end without a crash message when
   the program reading their output closes early (#99)
+- `aw init` refuses a password in any `://` template address, not only HTTP(S)
+  ones, and `aw sync` never contacts such an address (#102)
 
 ## [0.8.0] - 2026-12-24
 
