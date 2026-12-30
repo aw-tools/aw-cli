@@ -38,7 +38,7 @@ The primary threats are:
 | Input surface                 | Trust level                                                  | Validation                                                                                                                      |
 | ----------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
 | CLI arguments                 | Trusted (user-invoked)                                       | Clap argument parsing                                                                                                           |
-| Template URL and ref          | Partially trusted                                            | HTTP(S) URLs with embedded credentials, query strings or fragments are rejected                                                 |
+| Template URL and ref          | Partially trusted                                            | A `user:password@` part in a `://` URL is rejected, as are a user name, query string or fragment in an HTTP(S) one              |
 | Template contents (`aw init`) | Untrusted until the user reads                               | Not executed by `aw init`; a template other than the default is listed and confirmed first (see the threat model)               |
 | Manifest (`workspace.toml`)   | Partially trusted (seeded by the template, then user-edited) | TOML parsing via `serde`; repository paths must stay inside the workspace; values reach `git` as arguments and `garden` escaped |
 | Git and garden output         | Trusted (local tools)                                        | Parsed for reporting only                                                                                                       |
@@ -51,9 +51,10 @@ The primary threats are:
 - **Bounded subprocesses.** Template clones and fetches run under a timeout, and
   the child leads its own process group so a timeout tears down the whole tree
   rather than orphaning it.
-- **No embedded credentials.** A template URL carrying a user, password, query
-  string or fragment is refused with a message pointing at a git credential
-  helper.
+- **No embedded credentials.** A template URL with a `user:password@` part after
+  `://` is refused, whatever its scheme or helper prefix. An HTTP(S) one
+  carrying a user name, query string or fragment is refused too. The message
+  points at a git credential helper and does not repeat the address.
 - **Working trees are written by one command only.** `aw` clones, fetches, sets
   git configuration and creates symlinks for skills. The exception is
   `aw fast-forward`, which runs only when asked and moves a clean checkout on

@@ -27,6 +27,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the program reading their output closes early (#99)
 - `aw doctor` keeps its 10-second limit per remote when a shared `ssh`
   connection stays open (#101)
+- `aw init` refuses a password in any `://` template address, not only HTTP(S)
+  ones, and `aw sync` never contacts such an address (#102)
 
 ## [0.8.0] - 2026-12-24
 
