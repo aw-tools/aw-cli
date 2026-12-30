@@ -19,10 +19,12 @@ and those are made there first.
 ## Development
 
 Run `just setup` once per clone: it points git at `.githooks`, whose pre-commit
-hook checks formatting with dprint. Run `just ci` before pushing: it is the same
-pipeline the `CI` workflow runs, so a green run here is the check passing there.
-The Rust toolchain is pinned in `rust-toolchain.toml`, and throwaway files go
-under `tmp/`, which is ignored.
+hook checks formatting with dprint. Run `just ci` before pushing. The `CI`
+workflow also checks against Rust 1.85.0
+(`cargo +1.85.0 check --locked --all-targets`), cross-compiles release builds
+for five targets and runs the changelog check, so a change that passes here can
+still fail there. The Rust toolchain is pinned in `rust-toolchain.toml`, and
+throwaway files go under `tmp/`, which is ignored.
 
 A change to what a verb does is not finished when the suite passes. Build the
 binary, install it, and drive the changed behaviour through a real workspace.
@@ -64,8 +66,9 @@ entry is one sentence under twenty-five words, saying what the user can do or no
 longer suffers, naming only what they type or see, and ending with the pull
 request number: `(#12)`. A change nobody using the binary would notice adds
 nothing; label the pull request `no-changelog` so the check passes. The check
-only runs when `src/` changes, so a pull request that touches no code never
-meets it and needs no label.
+runs when a file under `src/` changes, and also when `justfile`,
+`.github/workflows/ci.yml` or `.github/filters.yml` does; the last of these
+holds the list. A pull request that changes none of them needs no label.
 
 ## Prose
 

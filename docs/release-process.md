@@ -60,8 +60,10 @@ rule, then rerun as under "Rerun or retag".
 Never empty the reviewers list. It is the boundary between pushing code and
 shipping a release.
 
-On your machine you need `just`, `dprint` and `gh` installed and configured.
-Start every release from a clean working tree on `main`.
+`just release-prep` runs `just ci`, so your machine needs `just`, `git`, the
+Rust toolchain, `cargo-deny`, `garden`, `dprint`, `vale`, `shellcheck` and
+`actionlint`. The later steps also need `gh`, signed in. Start every release
+from a clean working tree on `main`.
 
 ## Versioning before 1.0
 

@@ -72,7 +72,7 @@ release-prep VERSION:
 actionlint:
     actionlint
 
-# Run the full CI pipeline
+# Run CI locally, bar the Rust 1.85.0, cross-compile and changelog checks
 ci: fmt clippy test doc deny e2e vale budget test-lint shellcheck actionlint
 
 # Configure git hooks (run once after clone)
